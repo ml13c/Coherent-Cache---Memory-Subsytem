@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # run.sh: compile, elaborate and run one simulation with Vivado xsim.
 #
-# Usage: sim/run.sh -t <top> [-b <build>] [-d NAME=VAL]... [-s <seed>] [-p NAME=VAL]... [-k]
+# Usage: sim/run.sh -t <top> [-b <build>] [-d NAME=VAL]... [-s <seed>] [-p NAME=VAL]... [-k] [-c]
 #   -t  top module                 -b  build name (default: <top>)
 #   -d  compile-time define        -s  seed (default: 1)
 #   -p  plusarg                    -k  reuse an existing build (skip compile/elaborate)
+#   -c  save functional coverage to sim/out/<build>/covdb/seed_<n> (tests with covergroups)
 #
 # Output goes to sim/out/<build>/. Prints PASS or FAIL and exits 0 only on PASS.
 # A run passes only if its log contains "TEST PASSED" and no Error/Fatal lines:
@@ -18,10 +19,10 @@
 set -u
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-TOP="" BUILD="" SEED=1 KEEP=0
+TOP="" BUILD="" SEED=1 KEEP=0 COV=0
 DEFINES=() PLUSARGS=()
 
-while getopts "t:b:d:s:p:k" opt; do
+while getopts "t:b:d:s:p:kc" opt; do
   case "$opt" in
     t) TOP="$OPTARG" ;;
     b) BUILD="$OPTARG" ;;
@@ -29,6 +30,7 @@ while getopts "t:b:d:s:p:k" opt; do
     s) SEED="$OPTARG" ;;
     p) PLUSARGS+=("$OPTARG") ;;
     k) KEEP=1 ;;
+    c) COV=1 ;;
     *) sed -n '2,10p' "$0"; exit 2 ;;
   esac
 done
@@ -61,12 +63,13 @@ fail() { echo "FAIL  $BUILD seed=$SEED  ($1)"; exit 1; }
 
 # First warning line in a log (or in stdin), empty if none. Covers tool messages
 # ("WARNING:") and $warning ("Warning:").
-first_warning() { grep -i -m1 '^warning' "$@"; }
+first_warning() { grep -iE -m1 '^warning|^UVM_WARNING [^:]' "$@"; }
 
 if [ "$KEEP" -eq 0 ] || [ ! -d "xsim.dir/$SNAP" ]; then
   rm -rf xsim.dir
   {
     echo "-sv"
+    echo "-L uvm"
     for d in "${DEFINES[@]+"${DEFINES[@]}"}"; do echo "-d $d"; done
     # Sources, relative to this build directory (sim/out/<build> -> repo root).
     grep -v -e '^\s*#' -e '^\s*$' "$ROOT/sim/files.f" | sed 's|^|../../../|'
@@ -75,7 +78,7 @@ if [ "$KEEP" -eq 0 ] || [ ! -d "xsim.dir/$SNAP" ]; then
   "$XVLOG" -f compile.f --log xvlog.log >/dev/null 2>&1
   { [ $? -eq 0 ] && ! grep -q '^ERROR' xvlog.log; } || fail "compile: sim/out/$BUILD/xvlog.log"
 
-  "$XELAB" "$TOP" -s "$SNAP" -debug typical --timescale 1ns/1ps --log xelab.log >/dev/null 2>&1
+  "$XELAB" "$TOP" -L uvm -s "$SNAP" -debug typical --timescale 1ns/1ps --log xelab.log >/dev/null 2>&1
   { [ $? -eq 0 ] && ! grep -q '^ERROR' xelab.log; } || fail "elaborate: sim/out/$BUILD/xelab.log"
 
   for l in xvlog.log xelab.log; do
@@ -90,12 +93,20 @@ fi
   echo "-sv_seed $SEED"
   for p in "${PLUSARGS[@]+"${PLUSARGS[@]}"}"; do echo "-testplusarg $p"; done
   echo "--log seed_${SEED}.log"
+  # One functional coverage database per seed. Only with -c: xsim warns when a
+  # test without covergroups is given a database name.
+  if [ "$COV" -eq 1 ]; then
+    echo "-cov_db_dir covdb"
+    echo "-cov_db_name seed_${SEED}"
+  fi
 } > "run_${SEED}.f"
 
 "$XSIM" "$SNAP" --file "run_${SEED}.f" >/dev/null 2>&1
 
 [ -f "$LOG" ] || fail "no log"
-grep -qE '^(Error|Fatal|ERROR|FATAL)' "$LOG" && fail "errors in sim/out/$BUILD/seed_${SEED}.log"
+# UVM messages start with UVM_ERROR/UVM_FATAL; the report summary lines
+# ("UVM_ERROR :    0") do not count.
+grep -qE '^(Error|Fatal|ERROR|FATAL)|^UVM_(ERROR|FATAL) [^:]' "$LOG" && fail "errors in sim/out/$BUILD/seed_${SEED}.log"
 grep -q 'TEST PASSED' "$LOG" || fail "no TEST PASSED in sim/out/$BUILD/seed_${SEED}.log"
 if grep -q '^RESET:' "$LOG"; then
   w="$(sed -n '/^RESET:/,$p' "$LOG" | first_warning)"

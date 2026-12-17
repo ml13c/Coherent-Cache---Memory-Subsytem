@@ -12,7 +12,7 @@ if {[llength $argv] < 1} {
 }
 set repo    [file normalize [file join [file dirname [info script]] ..]]
 set xpr     [file normalize [lindex $argv 0]]
-set sim_top [expr {[llength $argv] > 1 ? [lindex $argv 1] : "tb_l1"}]
+set sim_top [expr {[llength $argv] > 1 ? [lindex $argv 1] : "tb_top"}]
 
 open_project $xpr
 
@@ -43,6 +43,13 @@ add_files -norecurse -fileset sim_1     $tb
 set_property top l1_cache [get_filesets sources_1]
 set_property top $sim_top [get_filesets sim_1]
 set_property top_lib xil_defaultlib [get_filesets sim_1]
+
+# UVM: Vivado's precompiled UVM 1.2 library, the test to run, and run to the end.
+set sim [get_filesets sim_1]
+set_property -name {xsim.compile.xvlog.more_options}   -value {-L uvm} -objects $sim
+set_property -name {xsim.elaborate.xelab.more_options} -value {-L uvm} -objects $sim
+set_property -name {xsim.simulate.xsim.more_options}   -value {-testplusarg UVM_TESTNAME=l1_test} -objects $sim
+set_property -name {xsim.simulate.runtime}             -value {-all} -objects $sim
 update_compile_order -fileset sources_1
 update_compile_order -fileset sim_1
 

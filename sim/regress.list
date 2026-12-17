@@ -28,3 +28,10 @@ l1_stores_w2 tb_top        CACHE_WAYS=2  1,2,3      UVM_TESTNAME=l1_test,STORE_P
 # Directed sequences only
 l1_dir_w1    tb_top        CACHE_WAYS=1  1          UVM_TESTNAME=l1_test,N_REQ=0
 l1_dir_w2    tb_top        CACHE_WAYS=2  1          UVM_TESTNAME=l1_test,N_REQ=0
+
+coh_dir_w1   tb_coh        CACHE_WAYS=1  1,2,3      UVM_TESTNAME=coh_dir_test
+coh_dir_w2   tb_coh        CACHE_WAYS=2  1,2,3      UVM_TESTNAME=coh_dir_test
+coh_fast_w1  tb_coh        CACHE_WAYS=1  1          UVM_TESTNAME=coh_dir_test,MIN_LAT=0,MAX_LAT=0,REQ_READY_PCT=100
+coh_fast_w2  tb_coh        CACHE_WAYS=2  1          UVM_TESTNAME=coh_dir_test,MIN_LAT=0,MAX_LAT=0,REQ_READY_PCT=100
+coh_slow_w1  tb_coh        CACHE_WAYS=1  1          UVM_TESTNAME=coh_dir_test,MIN_LAT=5,MAX_LAT=40,REQ_READY_PCT=20
+coh_slow_w2  tb_coh        CACHE_WAYS=2  1          UVM_TESTNAME=coh_dir_test,MIN_LAT=5,MAX_LAT=40,REQ_READY_PCT=20

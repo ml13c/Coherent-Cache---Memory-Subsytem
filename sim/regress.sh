@@ -2,9 +2,10 @@
 # regress.sh: run every build x seed in a regression list and summarize.
 # Usage: sim/regress.sh [list]   (default: sim/regress.list)
 # Each build compiles once; later seeds reuse it. Exits 0 only if every run passes.
-# Afterwards, functional coverage of every UVM build (top tb_top) is merged with
-# xcrg, one merge per define set (WAYS=1 and WAYS=2 have different bins), into
-# sim/out/coverage/<defines>/, and the merged score is printed.
+# Afterwards, functional coverage of every UVM build (tops tb_top and tb_coh) is
+# merged with xcrg, one merge per top and define set (each top has its own
+# covergroups; WAYS=1 and WAYS=2 have different bins), into
+# sim/out/coverage/<top>_<defines>/, and the merged score is printed.
 
 set -u
 
@@ -17,7 +18,7 @@ while read -r build top defines seeds plusargs; do
   case "$build" in ''|\#*) continue ;; esac
 
   args=(-t "$top" -b "$build")
-  [ "$top" = "tb_top" ] && args+=(-c)
+  uvm=0; case "$top" in tb_top|tb_coh) uvm=1; args+=(-c) ;; esac
   [ "$defines"  != "-" ] && for d in ${defines//,/ };  do args+=(-d "$d"); done
   [ "$plusargs" != "-" ] && for p in ${plusargs//,/ }; do args+=(-p "$p"); done
 
@@ -25,8 +26,8 @@ while read -r build top defines seeds plusargs; do
   for s in ${seeds//,/ }; do
     if "$ROOT/sim/run.sh" "${args[@]}" -s "$s" "${keep[@]+"${keep[@]}"}"; then
       pass=$((pass + 1))
-      if [ "$top" = "tb_top" ]; then
-        cov_args[$defines]+=" -cov_db_dir ../../$build/covdb -cov_db_name seed_$s"
+      if [ "$uvm" -eq 1 ]; then
+        cov_args["$top $defines"]+=" -cov_db_dir ../../$build/covdb -cov_db_name seed_$s"
       fi
     else
       fail=$((fail + 1)); failed+=("$build seed=$s")

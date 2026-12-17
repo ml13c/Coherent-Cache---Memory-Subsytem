@@ -105,11 +105,14 @@ package cache_pkg;
 
   // Line l with the bytes enabled in be replaced by store word d. d is repeated
   // across the line, so byte b of the repeated copy is the byte that belongs there.
+  // Works on a local copy: assigning to the argument itself makes synthesis warn
+  // that the input has an internal driver (Synth 8-6104).
   function automatic line_t merge_line(line_t l, word_t d, line_strb_t be);
     line_t rep = {WORDS_PER_LINE{d}};
+    line_t r   = l;
     for (int unsigned b = 0; b < LINE_BYTES; b++)
-      if (be[b]) l[b*8 +: 8] = rep[b*8 +: 8];
-    return l;
+      if (be[b]) r[b*8 +: 8] = rep[b*8 +: 8];
+    return r;
   endfunction
 
   // ---------------------------------------------------------------------------

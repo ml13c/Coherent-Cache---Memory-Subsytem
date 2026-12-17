@@ -8,17 +8,19 @@ How the design is checked. Sections for parts not built yet are marked with the 
 | --- | --- |
 | `tb/env/cpu_if.sv`, `line_if.sv` | CPU port and line channel interfaces, with driver and monitor clocking blocks |
 | `tb/env/probe_if.sv` | White-box probe of `cache_ctrl` (the way used per request), bound into the RTL |
+| `tb/env/tag_probe_if.sv`, `bus_probe_if.sv` | White-box probes for two caches: a line's state in one cache, and each completed bus transaction |
 | `tb/env/cpu_agent_pkg.sv` | CPU agent: sequence item, driver, monitor, sequencer |
 | `tb/env/line_agent_pkg.sv` | Passive line channel monitor |
-| `tb/env/l1_env_pkg.sv` | Configuration, scoreboard, coverage, environment |
+| `tb/env/l1_env_pkg.sv` | Configuration, scoreboard, coverage, environment (one cache) |
+| `tb/env/coh_env_pkg.sv` | Bus monitor, global data scoreboard, bus coverage, environment (two caches) |
 | `tb/mem/mem_pkg.sv` | Memory model class and the initial-content function |
 | `tb/model/model_pkg.sv` | Reference model of one cache, wrapped by the scoreboard |
-| `tb/sva/` | Protocol assertions bound into `l1_cache`, lookup assertions bound into `cache_ctrl`, line-state and LRU assertions bound into `tag_array` |
-| `tb/tests/` | Sequences (`l1_seq_pkg`), tests (`l1_test_pkg`), the UVM top `tb_top`, and the package and memory-model tests |
+| `tb/sva/` | Protocol assertions bound into `l1_cache`, lookup and snoop assertions bound into `cache_ctrl`, line-state and LRU assertions bound into `tag_array`, bus assertions bound into `snoop_bus`, SWMR bound into `coherent_top` |
+| `tb/tests/` | Sequences (`l1_seq_pkg`), tests (`l1_test_pkg`, `coh_test_pkg`), the UVM tops `tb_top` (one cache) and `tb_coh` (`coherent_top`), and the package and memory-model tests |
 | `sim/` | File list, run, regression, mutation and comparison scripts |
 
 ## UVM Environment
-One `l1_env` per cache. Stage 6 instantiates one CPU agent per cache under a shared scoreboard.
+`l1_env` verifies one cache against the memory model (`tb_top`). `coh_env` reuses the same CPU agent and line monitor for `coherent_top` ([Coherence Environment](#coherence-environment)).
 
 ```mermaid
 flowchart LR
@@ -68,11 +70,20 @@ A line that was never written reads back a pattern computed from its address: ea
 | `a_resp_has_req` | A response is valid only while a request is outstanding |
 | `a_cmd_known` | Command and address are not X while the request is valid |
 | `a_strb_nonzero` | A store's strobe is not `0000` |
-| `a_no_dirty_overwrite` | An M line is never replaced by another tag; its WriteBack must set it to I first |
-| `a_no_s_single` | No line is written to S while one cache runs alone (memory ties `shared` to 0). Removed or replaced in Stage 6 |
+| `a_no_dirty_overwrite` | A fill (the only tag write) never lands on an M line; its WriteBack must set it to I first |
+| `a_no_s_single` | No line is written to S while one cache runs alone (memory ties `shared` to 0). Single-cache bench only (`SINGLE = 1`) |
 | `a_one_hit` | A lookup hits at most one way (`$onehot0`) |
 | `a_no_dup_tag` | No set holds the same tag in two valid ways |
-| `a_lru_on_invalid` | If a set has an invalid way, its LRU bit points at an invalid way. True only without snoops: removed or replaced in Stage 6 |
+| `a_lru_on_invalid` | If a set has an invalid way, its LRU bit points at an invalid way. True only without snoops: single-cache bench only |
+| `a_snoop_not_owner` | A cache is never snooped while it owns the bus or has its own request in flight |
+| `a_snoop_cmd` | A WriteBack is never snooped |
+| `a_grant_hit_is_upgrade` | At the grant, the requested line is present only for a store to S |
+| `a_gnt_onehot` | At most one cache holds `bus_gnt` |
+| `a_gnt_held`, `a_gnt_requested` | A grant lasts until the owner's response; it goes only to a cache that asked |
+| `a_req_granted` | A cache drives its line channel only while granted |
+| `a_snoop_peer`, `a_snoop_resp` | Only the non-owner is snooped; its response comes exactly one cycle later |
+| `a_no_upgr_mem` | BusUpgr never reaches memory |
+| `a_swmr` | No line is M or E in one cache while the other holds it valid, checked in every set every cycle |
 
 Every failure message names its assertion (`[a_...]`), because xsim does not print the label; `sim/mutate.sh` classifies by it.
 
@@ -159,8 +170,33 @@ Every config runs at `WAYS = 1` and `WAYS = 2` with the same seeds (builds `<con
 | `l1_stores` | 100 | default | 1–3 |
 | `l1_dir` | directed only (`N_REQ=0`) | default | 1 |
 
+## Coherence Environment
+`tb_coh` instantiates `coherent_top` with one CPU agent per cache, a line monitor on the memory channel and a bus monitor fed by `bus_probe_if` (one item per completed transaction: owner, command, line, peer hit, peer dirty).
+
+**Global data check.** Every access has a commit cycle: a hit commits in its accept cycle, a miss or upgrade in the cycle its line is written. Both are exactly one cycle before the CPU response, so the scoreboard processes responses from both CPUs in arrival order against one architectural memory (the value half of `cache_model`): a load must return the latest value of every byte, a store updates it. This is stricter than the plan's "legal at some point between accept and response". Two responses in the same cycle commute: SWMR forbids a store and another access to the same line committing together. Every WriteBack on the memory channel, from an eviction or from a BusRd that hit a Modified peer, must carry the architectural line.
+
+`coherent_top` connects each cache's ports through nets local to its generate block. Connecting array elements directly made xsim 2025.2 assertions sample wrong values ([bugs.md #5](bugs.md)).
+
+## Coherence Test
+`coh_dir_test` runs named scenarios, one access at a time. After every step it compares, exactly and in order, the bus transactions, the memory commands and the state of the named lines in both caches (`tag_probe_if`). MSI: loads fill in S.
+
+| Scenario | Checks |
+| --- | --- |
+| Cold load; shared read | BusRd from memory; second reader sees a clean peer hit, both S; later loads hit |
+| Store miss, no sharer | BusRdX, M; store and load hits stay on chip |
+| Read from a Modified peer | BusRd, peer dirty: memory gets the peer's line, both S, reader gets the stored word |
+| Write to a Modified peer's line | BusRdX, peer dirty: no memory access, owner moves, partial strobe merges into the peer's line |
+| Upgrade with / without a sharer | BusUpgr, no memory access; the sharer goes to I |
+| Sharer invalidated by BusRdX | Clean peer hit, memory read, sharer I |
+| Dirty eviction through the bus, each CPU | WriteBack is not snooped; the other CPU then reads the written-back value from memory |
+| Clean eviction is silent | No WriteBack for an S victim |
+| Snoop invalidates the MRU way (`WAYS = 2`) | The next fill takes the invalid way and keeps the LRU line |
+| Both CPUs, same line, different words | Ownership moves three times without memory; the final reader sees all three words |
+
+13 scenarios, 49 steps at `WAYS = 2` (12 and 41 at `WAYS = 1`). Every load is also data-checked.
+
 ## Coverage
-Sampled by `l1_coverage` from checked requests. `sim/regress.sh` saves one database per run (`run.sh -c`) and merges them with `xcrg`, once per `WAYS` value (the way bins differ), into `sim/out/coverage/`.
+Sampled by `l1_coverage` from checked requests (one cache) and by `coh_coverage` from completed bus transactions (two caches). `sim/regress.sh` saves one database per run (`run.sh -c`) and merges them with `xcrg`, once per top and `WAYS` value (the covergroups and way bins differ), into `sim/out/coverage/`.
 
 | Covergroup | Bins |
 | --- | --- |
@@ -170,48 +206,49 @@ Sampled by `l1_coverage` from checked requests. `sim/regress.sh` saves one datab
 | `cg_mem` | BusRd/BusRdX/WriteBack × with/without backpressure; BusUpgr illegal |
 | `cg_victim` | victim way × clean/dirty × evicted by load/store |
 | `cg_lru_hit` | hit way × the set's LRU bit before the hit |
+| `cg_bus` (`coh_coverage`) | cache × bus command; snooped command × peer miss/clean/dirty (BusUpgr with a dirty peer is impossible) |
 
 **Goal:** 100% of every covergroup in the merged regression at each `WAYS`, and 100% of every reachable covergroup in each single default run. **Result:** 100% merged at `WAYS = 1` and at `WAYS = 2`; every default-config run alone also reaches 100%.
 
 ## Mutation Testing
-`sim/mutate.sh` plants each bug from `sim/mutants.list` alone in a scratch copy of the sources, runs `l1_test` at `WAYS = 2`, seed 1, 3,000 random requests, and reruns a survivor with seeds 2 and 3. It reads which checks fired from the log. The list covers the cumulative Stage 1–3 set; earlier stages ran subsets of it against `tb_l1`, the module testbench this environment replaced.
+`sim/mutate.sh` plants each bug from `sim/mutants.list` alone in a scratch copy of the sources, runs `l1_test` at `WAYS = 2`, seed 1, 3,000 random requests, and reruns a survivor with seeds 2 and 3, then with `coh_dir_test` on two caches. It reads which checks fired from the log. The list covers the cumulative Stage 1–3 set, retargeted at the Stage 6 controller; earlier stages ran subsets of it against `tb_l1`, the module testbench this environment replaced. Coherence mutants follow in Stage 7.
 
 | ID | Planted bug | Caught by (first seed) |
 | --- | --- | --- |
 | R1 | Hit returns word 0 of the line | Data |
-| R2 | Tag compare ignores the line state | `a_resp_known` (X), `a_one_outstanding`, watchdog |
-| R3 | Fill and WriteBack update the tag of the CPU port's set | `a_lru_on_invalid`, `a_no_dup_tag`, `a_one_hit`, `a_no_dirty_overwrite`, way, data, traffic, latency |
+| R2 | Tag compare ignores the line state | `a_resp_known`, `a_one_outstanding`, watchdog |
+| R3 | Fill and WriteBack update the tag of the CPU port's set | `a_lru_on_invalid`, way, traffic, latency, watchdog |
 | R4 | Miss returns word 0 of the fill | Data |
-| R5 | Tag compare ignores tag bit 0 | Way, data, traffic, `a_no_dirty_overwrite` |
-| R6 | Tag compare ignores the top tag bit | Way, traffic, data, `a_no_dirty_overwrite` |
+| R5 | Tag compare ignores tag bit 0 | Way, Data, traffic, WriteBack data, run requirement |
+| R6 | Tag compare ignores the top tag bit | Way, traffic, Data, run requirement, WriteBack data |
 | R7 | REQ leaves without waiting for `req_ready` | `a_valid_held`, watchdog |
-| R8 | Fill installs the line as I | Traffic, latency, way, data |
+| R8 | Fill installs the line as I | Traffic, latency, way, Data, run requirement |
 | M1 | Store hit ignores the strobe | Data, WriteBack data |
-| M2 | Dirty victim not written back | `a_no_dirty_overwrite`, traffic, data |
-| M3 | WriteBack to the new line's address | Traffic, data |
-| M4 | Store hit leaves the line in E | Traffic, data, WriteBack data |
-| M5 | Store miss merges at word 0 | WriteBack data, data |
-| M6 | Store miss: the fill overwrites the store bytes | WriteBack data, data |
-| M7 | Clean victim also written back | Traffic only (data stays correct) |
-| M8 | RAM enable not FSM-gated | `a_payload_stable`, WriteBack data, data |
-| M9 | WriteBack completion leaves the victim in M | `a_no_dirty_overwrite` only: the fill overwrites the line, so data and traffic stay correct |
-| M10 | Load fill installs S instead of E | `a_no_s_single` only |
+| M2 | Dirty victim not written back | Data, `a_no_dirty_overwrite`, traffic, run requirement |
+| M3 | WriteBack to the new line's address | Data, traffic |
+| M4 | Store hit leaves the line in E | Data, traffic, WriteBack data, run requirement |
+| M5 | Store miss merges at word 0 | WriteBack data, Data |
+| M6 | Store miss: the fill overwrites the store bytes | WriteBack data, Data |
+| M7 | Clean victim also written back | Traffic, run requirement (data stays correct) |
+| M8 | RAM enable not FSM-gated | Data, WriteBack data |
+| M9 | WriteBack completion leaves the victim in M | Watchdog (the victim stays M, so every grant writes it back again) |
+| M10 | Load fill installs S instead of E | `a_no_s_single`, traffic, latency, covergroup illegal bin |
 | T1 | Stimulus may send a store with strobe `0000` | `a_strb_nonzero`, covergroup illegal bin |
-| L1 | LRU flipped instead of set to the other way | `a_lru_on_invalid`, way, traffic |
-| L2 | LRU not updated on store hits | Way, traffic |
-| L3 | LRU also updated on WriteBack completion | `a_lru_on_invalid` only: the fill that follows writes the same value, and the CPU is stalled in between |
-| L4 | Victim ignores invalid ways | **Not caught, seeds 1–3: equivalent until Stage 6.** Without snoops an invalid way is always the LRU way, so the mutant picks the same way; `a_lru_on_invalid` guards exactly that invariant. A snoop that invalidates the MRU way makes it observable |
-| L5 | Fill marks the filled way as LRU | `a_lru_on_invalid`, way, traffic |
-| L6 | Hit marks the hit way as LRU | `a_lru_on_invalid`, way, traffic |
-| L7 | LRU not updated on fill | `a_lru_on_invalid`, way, traffic |
-| L8 | Hit updates the LRU bit of the previous request's set | `a_lru_on_invalid`, way, traffic |
+| L1 | LRU flipped instead of set to the other way | `a_lru_on_invalid`, way, traffic, latency, run requirement |
+| L2 | LRU not updated on store hits | Way, traffic, latency, run requirement |
+| L3 | LRU also updated on WriteBack completion | `a_lru_on_invalid` only: the fill that follows writes the same value |
+| L4 | Victim ignores invalid ways | `coh_dir_test` only: line state, memory commands, bus transactions (the snoop-invalidated MRU way; `l1_test` cannot see it, an invalid way is always LRU there) |
+| L5 | Fill marks the filled way as LRU | `a_lru_on_invalid`, way, traffic, latency, run requirement |
+| L6 | Hit marks the hit way as LRU | `a_lru_on_invalid`, way, traffic, latency, run requirement |
+| L7 | LRU not updated on fill | `a_lru_on_invalid`, way, traffic, latency, run requirement |
+| L8 | Hit updates the LRU bit of the previous request's set | `a_lru_on_invalid`, way, traffic, latency, run requirement |
 | W1 | Victim prefers the highest invalid way | Way only: the ways are relabeled consistently, so data and traffic are identical |
 | W2 | Hit data always muxed from way 0 | Data |
 | W3 | Store hit writes the previous request's way | Data, WriteBack data |
-| W4 | Tag compare ignores way 1 | `a_no_dup_tag`, way, traffic, latency, data |
-| W5 | WriteBack address built from way 0's tag | `a_no_dirty_overwrite`, traffic, data |
+| W4 | Tag compare ignores way 1 | `a_no_dup_tag`, way, traffic, latency, Data, WriteBack data, run requirement |
+| W5 | WriteBack address built from way 0's tag | Data, traffic, WriteBack data |
 
-**31 of 31 killable mutants caught**; L4 is equivalent until Stage 6. Every bug is caught by at least one check besides the white-box way check, except W1, which has no functional effect. The data check never fires on an LRU mutant: it is independent of the replacement policy by design, so traffic and way carry replacement.
+**32 of 32 mutants caught** (Stage 6). L4 was equivalent with one cache and is now caught by the two-cache test. Every bug is caught by at least one check besides the white-box way check, except W1, which has no functional effect. The data check never fires on an LRU mutant: it is independent of the replacement policy by design, so traffic and way carry replacement.
 
 ## WAYS = 1 vs WAYS = 2
 Seed N drives the same 3,000 random addresses at both widths, so `sim/compare_ways.sh <config>` can compare them from the regression logs. It flags a seed where 2 ways do not reduce eviction misses (misses that replace a valid line: conflict and capacity; the test does not split them).

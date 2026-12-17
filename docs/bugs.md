@@ -61,3 +61,18 @@ Bugs found by the testbench, in the order found.
 **Root cause.** The requirement said a loads-only random phase writes nothing back, but the directed phase runs first and contains stores. At `WAYS = 1` its last accesses happen to leave every line clean. At `WAYS = 2` both lines of the first directed set fit, so A, CONFLICT and T1 are still dirty when the random phase starts, and random loads evict them. The WriteBacks were correct.
 
 **Fix.** The model counts dirty lines at the end of the directed phase (`n_dirty`), and the requirement became: random-phase WriteBacks ≤ that count.
+
+## 5. xsim samples ports connected to array elements wrongly in assertions
+
+| | |
+| --- | --- |
+| Stage | 6 |
+| Found by | Every bound port assertion in cache 1 of `coherent_top` failing from the first cycle (`a_valid_low_after_reset`, `a_ctrl_known`, `a_resp_known`) |
+| Seed | 1 (any seed) |
+| Component | Simulator (xsim 2025.2), not RTL or testbench logic |
+
+**Symptom.** Thousands of SVA failures in `g_cache[1].u_l1`, a few in `g_cache[0]` (`a_addr_aligned` reporting the aligned address `0x820`). `get_value` showed every signal, including the assertion module's own ports, at the correct value.
+
+**Root cause.** Reduced to a 20-line reproduction: a module port connected to an array element or bit-select (`.v(v[1])`, packed or unpacked) is read correctly by design logic but wrongly by a concurrent assertion that samples it, whether the checker is bound or instantiated. A port connected to a plain net works.
+
+**Fix.** `coherent_top` connects each cache through nets local to its generate block (`assign req_valid = cpu_req_valid[i];`) and never connects an array element to a port directly. A positive control in the reproduction (bit 1 = 1) still fails exactly where it should.

@@ -4,8 +4,6 @@ Target design for the finished system. Sections for parts that are not built yet
 
 ## Overview
 
-> Planned (Stage 6)
-
 Two L1 data caches, one per CPU, share memory through an atomic snooping bus. MESI keeps their copies coherent. The CPUs and the memory are testbench models; everything inside `coherent_top` is synthesizable.
 
 ```mermaid
@@ -22,7 +20,7 @@ flowchart LR
     BUS <-->|"line channel"| MEM["Memory model<br/>TB, random latency"]
 ```
 
-Stages 1–5 build and verify one `l1_cache` connected directly to the memory model. Stage 6 places two caches behind `snoop_bus`. The cache's memory-side port is the same line channel in both builds, so the miss path is written once.
+Stages 1–5 built and verified one `l1_cache` connected directly to the memory model. Stage 6 places two caches behind `snoop_bus`. The cache's memory-side port is the same line channel in both builds, so the miss path is written once. The single-cache testbench still runs: it ties `bus_gnt` to `bus_req` and never snoops.
 
 | Module | Role | Why it is a separate module |
 | --- | --- | --- |
@@ -84,8 +82,6 @@ Tags are compared combinationally in the cycle a request is accepted, so the hit
 
 ## Interfaces
 
-> Bus and snoop ports: Planned (Stage 6).
-
 RTL modules use plain ports. The testbench wraps them in SystemVerilog interfaces.
 
 ### CPU Port (per cache)
@@ -120,7 +116,7 @@ The cache accepts at most one request until it responds. It can accept the next 
 - A full line moves in one beat. Bursts would add beat counters to every master and slave without teaching anything about caching.
 - Memory treats `BusRd` and `BusRdX` as reads and `WriteBack` as a write. `BusUpgr` never reaches memory.
 
-### Bus Port (Stage 6)
+### Bus Port
 
 | Signal | Dir (cache) | Meaning |
 | --- | --- | --- |
@@ -129,7 +125,7 @@ The cache accepts at most one request until it responds. It can accept the next 
 
 The cache drives the line channel only while it holds `bus_gnt`. It picks the command after the grant arrives, not when it raises `bus_req` (see [Races](#races)). This is why arbitration is a separate request/grant pair: an AXI-style request could not change its command while waiting.
 
-### Snoop Port (Stage 6)
+### Snoop Port
 
 | Signal | Dir (cache) | Meaning |
 | --- | --- | --- |
@@ -145,8 +141,6 @@ Snoops have fixed latency and no ready. They win the tag lookup over the CPU (th
 
 ## Cache Controller
 
-> Planned (Stage 6: ARB)
-
 ```mermaid
 stateDiagram-v2
     direction LR
@@ -159,14 +153,14 @@ stateDiagram-v2
     WAIT --> IDLE: fill or upgrade done
 ```
 
-Stages 1–5 have no bus: IDLE goes straight to REQ, and a finished WriteBack returns to REQ for the fill.
+With one cache and no bus, `bus_gnt` is tied to `bus_req`, so ARB lasts one cycle.
 
 | State | Action |
 | --- | --- |
-| IDLE | Serve a snoop if present. Otherwise accept a CPU request and compare tags. A hit completes here; a miss leaves IDLE. |
-| ARB | Hold `bus_req`. On grant, re-read the state of the target line and the victim and choose the command. |
+| IDLE | Serve a snoop if present (`cpu_req_ready` is low that cycle). Otherwise accept a CPU request and compare tags. A hit completes here; a miss or a store to S leaves IDLE. |
+| ARB | Hold `bus_req`. Snoops may still arrive. On grant, re-read the set: choose the victim and the command (below). |
 | REQ | Hold `req_valid` with the chosen command until accepted. |
-| WAIT | Wait for the response. After a WriteBack, the victim becomes I and the fill follows. After a fill or upgrade, write the line, set state and LRU, and respond next cycle. |
+| WAIT | Wait for the response. After a WriteBack, the victim becomes I and the cache asks for the bus again. After a fill or upgrade, write the line (or the store bytes), set state and LRU, and respond next cycle. |
 
 ### Hits
 A hit updates data, state and LRU at the end of its accept cycle. The next request, accepted one cycle later, sees those updates, so back-to-back hits need no forwarding.
@@ -200,7 +194,7 @@ The data array has one write enable per byte (32 per line). A store shifts its 4
 ### Dirty Eviction
 If the selected victim contains modified data, memory is stale. The cache therefore writes the victim line back before requesting the new one. The victim stays in the array until the WriteBack is issued; there is no writeback buffer. A snoop that arrives while the cache waits for the bus finds the line in the array as usual. The cost is one extra memory round trip on every dirty miss.
 
-The WriteBack data comes from the data RAM's output register, not from a copy. The lookup read in the accept cycle leaves the victim set in that register, and the RAM is enabled only by an accepted CPU request (IDLE) or a fill (WAIT). A new CPU request presented during REQ or WAIT is not accepted, so it cannot enable the RAM, and the register holds the victim line until the WriteBack completes. The WriteBack response returns no data and does not touch the RAM; the controller tells it from a fill response by the command it sent.
+The WriteBack data comes from the data RAM's port A output register, not from a copy. The lookup read in the accept cycle leaves the whole set in that register, and port A is enabled only by an accepted CPU request (IDLE), a fill or an upgrade (WAIT). Snoops read port B. A new CPU request presented during REQ or WAIT is not accepted, so it cannot enable the RAM, and the register holds the victim line until the WriteBack completes. The WriteBack response returns no data and does not touch the RAM; the controller tells it from a fill response by the command it sent.
 
 ```mermaid
 sequenceDiagram
@@ -230,15 +224,15 @@ sequenceDiagram
 
 The victim is the first invalid way; if every way is valid, the LRU way. One bit per set names the way to evict next. Every hit (load or store, at the end of its accept cycle) and every fill sets it to the other way. It is set, not flipped: a second hit to the same way leaves it unchanged. A WriteBack does not touch it. Snoops do not touch it either: they are not uses by this cache's CPU.
 
-The victim way and its dirty bit are chosen in the accept cycle, from the same combinational tag read as the hit check, so the miss path starts with no extra cycle.
+The victim way and its dirty bit are chosen when the bus grant arrives, from a fresh read of the set, not in the accept cycle: a snoop while waiting can invalidate a way or clean the victim. This also keeps the victim mux off the accept-cycle timing path.
 
-Without snoops, an invalid way is always the LRU way: lines become invalid only through the WriteBack of the LRU victim. First-invalid selection matters from Stage 6, when a snoop can invalidate the most recently used way.
+Without snoops, an invalid way is always the LRU way: lines become invalid only through the WriteBack of the LRU victim. With two caches, a snoop can invalidate the most recently used way; first-invalid selection then fills that way and keeps the LRU line, which is still in use.
 
 `WAYS` is a parameter, 1 or 2. At `WAYS = 1` (direct-mapped) the LRU bit is always 0 and synthesis removes it. Elaboration rejects more than 2 ways: one bit per set is exact LRU only for 2. A 4-way build would use tree-PLRU (3 bits per set).
 
 ## Coherence
 
-> Planned (Stage 6: MSI. Stage 7: E state and races)
+> E state: Planned (Stage 7). Stage 6 builds MSI: the bus reports `shared = 1` on every BusRd, so a load always fills in S and a store to a line nobody else holds still needs BusUpgr. Stage 7 drives `shared` from the peer's snoop hit.
 
 ### MESI States
 
@@ -282,6 +276,23 @@ Hits stay in their state and are omitted.
 
 ### Atomic Bus
 The bus serves one transaction at a time, from grant to response. A cache never sees a snoop for a line while its own transaction is on the bus, so no transient states are needed. The cost is no overlap between transactions. The round-robin arbiter gives priority to the other cache after each grant, so neither cache can starve.
+
+### Snoop Bus Sequencing
+`snoop_bus` runs one transaction from grant to response:
+
+| State | Action |
+| --- | --- |
+| `B_IDLE` | Grant a requesting cache, round robin |
+| `B_GNT` | Accept the owner's line channel request |
+| `B_SNOOP` | Snoop the peer (BusRd, BusRdX, BusUpgr; a WriteBack skips this) |
+| `B_SNP_RESP` | Peer answers: hit, dirty, line. Decide the memory command |
+| `B_MEM_REQ` / `B_MEM_WAIT` | Memory read (BusRd/BusRdX, peer not M), WriteBack of the peer's line (BusRd, peer M), or the owner's WriteBack |
+| `B_RESP` | Respond to the owner: the peer's line if it was M, else memory's. The grant ends with this handshake |
+
+BusRdX with a Modified peer and BusUpgr never reach memory.
+
+### Snoop Response
+A snoop takes the tag read port for one cycle; a CPU request waiting that cycle is accepted the next. The state changes at the end of the snoop cycle (BusRd: any → S; BusRdX, BusUpgr: any → I) and the response follows one cycle later, with the line read on data array port B. A cache is snooped only while the other cache owns the bus, so a snoop never meets its own REQ or WAIT.
 
 ### Read From a Modified Peer
 
@@ -370,7 +381,7 @@ The board demo (Stage 9) needs 100 MHz. Options, from least to most invasive:
 2. Write the store-hit data one cycle later from a registered copy (way, index, strobe, data). The BRAM write enable then starts at a flop. A load accepted in that cycle to the same line needs the pending bytes forwarded.
 3. Register the CPU request before the tag lookup: a 2-cycle hit.
 
-Option 1 is part of the Stage 6 tag-array change (snoops write state only). The rest is decided with the full-system numbers in Stage 8.
+Option 1 is in place since Stage 6: only a fill writes a tag; store hits, snoops and WriteBacks write the state alone. The numbers above are from before it. The rest is decided with the full-system numbers in Stage 8.
 
 ## Reset
 Synchronous, active-high `rst`. Every line state goes to I, every LRU bit to 0, and the controller and bus to idle. The data array is not reset: block RAM cannot be, and an I line is never read.

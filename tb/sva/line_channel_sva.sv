@@ -48,14 +48,14 @@ module line_channel_sva
 
   a_one_outstanding: assert property (@(posedge clk) disable iff (rst)
     req_hs |-> outstanding == 0 || (outstanding == 1 && resp_hs))
-    else $error("%s: request accepted while another is outstanding", NAME);
+    else $error("%s: [a_one_outstanding] request accepted while another is outstanding", NAME);
 
   a_resp_has_req: assert property (@(posedge clk) disable iff (rst)
     resp_valid |-> outstanding == 1)
-    else $error("%s: response without an outstanding request", NAME);
+    else $error("%s: [a_resp_has_req] response without an outstanding request", NAME);
 
   a_cmd_known: assert property (@(posedge clk) disable iff (rst)
     req_valid |-> !$isunknown({req_cmd, req_addr}))
-    else $error("%s: request cmd/addr is X while valid", NAME);
+    else $error("%s: [a_cmd_known] request cmd/addr is X while valid", NAME);
 
 endmodule

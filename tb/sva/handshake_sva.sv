@@ -19,18 +19,18 @@ module handshake_sva #(
 
   a_valid_held: assert property (@(posedge clk) disable iff (rst)
     valid && !ready |=> valid)
-    else $error("%s: valid dropped before handshake", NAME);
+    else $error("%s: [a_valid_held] valid dropped before handshake", NAME);
 
   a_payload_stable: assert property (@(posedge clk) disable iff (rst)
     valid && !ready |=> $stable(payload))
-    else $error("%s: payload changed while valid && !ready", NAME);
+    else $error("%s: [a_payload_stable] payload changed while valid && !ready", NAME);
 
   a_ctrl_known: assert property (@(posedge clk) disable iff (rst)
     !$isunknown({valid, ready}))
-    else $error("%s: valid/ready is X or Z", NAME);
+    else $error("%s: [a_ctrl_known] valid/ready is X or Z", NAME);
 
   a_valid_low_after_reset: assert property (@(posedge clk)
     rst |=> !valid)
-    else $error("%s: valid high in the cycle after reset", NAME);
+    else $error("%s: [a_valid_low_after_reset] valid high in the cycle after reset", NAME);
 
 endmodule

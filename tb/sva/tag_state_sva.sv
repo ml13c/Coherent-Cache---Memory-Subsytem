@@ -28,14 +28,14 @@ module tag_state_sva
   // never replaced by another line: its WriteBack must set it to I first.
   a_no_dirty_overwrite: assert property (@(posedge clk) disable iff (rst)
     wr_en && old_state == MESI_M |-> wr_tag == old_tag)
-    else $error("%s: set %0d way %0d: M line tag 0x%0h overwritten by tag 0x%0h without WriteBack",
+    else $error("%s: [a_no_dirty_overwrite] set %0d way %0d: M line tag 0x%0h overwritten by tag 0x%0h without WriteBack",
                 NAME, wr_index, wr_way, old_tag, wr_tag);
 
   // Stage 6: remove or replace. With one cache, memory ties resp_shared to 0, so
   // no line can be S. With two caches S is legal and this check would fail.
   a_no_s_single: assert property (@(posedge clk) disable iff (rst)
     wr_en |-> wr_state != MESI_S)
-    else $error("%s: set %0d way %0d written to S in single-cache mode", NAME, wr_index, wr_way);
+    else $error("%s: [a_no_s_single] set %0d way %0d written to S in single-cache mode", NAME, wr_index, wr_way);
 
   // Per-set flags, computed from the storage and then sampled by the assertions.
   // (Calling a function on the arrays inside the property would read them after
@@ -63,7 +63,7 @@ module tag_state_sva
     // would update only one of them.
     a_no_dup_tag: assert property (@(posedge clk) disable iff (rst)
       !dup_tag[s])
-      else $error("%s: set %0d holds one tag in more than one valid way", NAME, s);
+      else $error("%s: [a_no_dup_tag] set %0d holds one tag in more than one valid way", NAME, s);
 
     // Stage 6: remove or replace. Without snoops, lines become invalid only by
     // WriteBack of the LRU victim, so an invalid way is always the LRU way. A snoop
@@ -71,7 +71,7 @@ module tag_state_sva
     // selection (cache_ctrl) is what keeps the valid line.
     a_lru_on_invalid: assert property (@(posedge clk) disable iff (rst)
       !lru_bad[s])
-      else $error("%s: set %0d has an invalid way but LRU points at valid way %0d",
+      else $error("%s: [a_lru_on_invalid] set %0d has an invalid way but LRU points at valid way %0d",
                   NAME, s, $sampled(lru[s]));
   end
 

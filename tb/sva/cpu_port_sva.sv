@@ -37,23 +37,23 @@ module cpu_port_sva
 
   a_one_outstanding: assert property (@(posedge clk) disable iff (rst)
     req_hs |-> outstanding == 0 || (outstanding == 1 && resp_valid))
-    else $error("%s: request accepted while another is outstanding", NAME);
+    else $error("%s: [a_one_outstanding] request accepted while another is outstanding", NAME);
 
   a_resp_has_req: assert property (@(posedge clk) disable iff (rst)
     resp_valid |-> outstanding == 1)
-    else $error("%s: response without an outstanding request", NAME);
+    else $error("%s: [a_resp_has_req] response without an outstanding request", NAME);
 
   a_resp_known: assert property (@(posedge clk) disable iff (rst)
     !$isunknown(resp_valid))
-    else $error("%s: resp_valid is X or Z", NAME);
+    else $error("%s: [a_resp_known] resp_valid is X or Z", NAME);
 
   a_addr_aligned: assert property (@(posedge clk) disable iff (rst)
     req_valid |-> req_addr[BYTE_OFF_W-1:0] == '0)
-    else $error("%s: request address 0x%08h not word-aligned", NAME, req_addr);
+    else $error("%s: [a_addr_aligned] request address 0x%08h not word-aligned", NAME, req_addr);
 
   // A CPU store always writes at least one byte. An all-zero strobe is illegal.
   a_strb_nonzero: assert property (@(posedge clk) disable iff (rst)
     req_valid && req_we |-> req_strb != '0)
-    else $error("%s: store to 0x%08h with strobe 0000", NAME, req_addr);
+    else $error("%s: [a_strb_nonzero] store to 0x%08h with strobe 0000", NAME, req_addr);
 
 endmodule

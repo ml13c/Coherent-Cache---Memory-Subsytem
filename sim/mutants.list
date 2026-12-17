@@ -1,0 +1,45 @@
+# Planted bugs for sim/mutate.sh. One substitution per line; lines with the same
+# ID are applied together. Fields are separated by " @@ ":
+#   ID @@ expect @@ file @@ original text @@ replacement @@ description
+# expect: kill (the testbench must catch it) or equiv (no observable effect yet;
+# the reason is in docs/verification.md). The original text must match exactly
+# once; "\n" stands for a line break.
+
+# Read path (Stage 1)
+R1 @@ kill @@ rtl/cache_ctrl.sv @@ : get_word(data_rdata[way_q], get_word_off(req_addr_q)); @@ : get_word(data_rdata[way_q], '0); @@ Hit returns word 0 of the line
+R2 @@ kill @@ rtl/cache_ctrl.sv @@ way_hit[w] = is_valid(tag_rd_state[w]) && (tag_rd_tag[w] @@ way_hit[w] = (tag_rd_tag[w] @@ Tag compare ignores the line state
+R3 @@ kill @@ rtl/cache_ctrl.sv @@ tag_wr_index = get_index(req_addr_q); @@ tag_wr_index = get_index(cpu_req_addr); @@ Fill and WriteBack update the tag of the CPU port's set
+R4 @@ kill @@ rtl/cache_ctrl.sv @@ fill_word_q <= get_word(mem_resp_rdata, get_word_off(req_addr_q)); @@ fill_word_q <= get_word(mem_resp_rdata, '0); @@ Miss returns word 0 of the fill
+R5 @@ kill @@ rtl/cache_ctrl.sv @@ (tag_rd_tag[w] == get_tag(cpu_req_addr)) @@ ((tag_rd_tag[w] | tag_t'(1)) == (get_tag(cpu_req_addr) | tag_t'(1))) @@ Tag compare ignores tag bit 0
+R6 @@ kill @@ rtl/cache_ctrl.sv @@ (tag_rd_tag[w] == get_tag(cpu_req_addr)) @@ ((tag_rd_tag[w] | (tag_t'(1) << (TAG_W-1))) == (get_tag(cpu_req_addr) | (tag_t'(1) << (TAG_W-1)))) @@ Tag compare ignores the top tag bit
+R7 @@ kill @@ rtl/cache_ctrl.sv @@ REQ:  if (mem_req_ready)  state_d = WAIT; @@ REQ:  state_d = WAIT; @@ REQ leaves without waiting for req_ready
+R8 @@ kill @@ rtl/cache_ctrl.sv @@ tag_wr_state = req_we_q ? MESI_M : (mem_resp_shared ? MESI_S : MESI_E); @@ tag_wr_state = MESI_I; @@ Fill installs the line as I
+
+# Write path and eviction (Stage 2)
+M1 @@ kill @@ rtl/cache_ctrl.sv @@ data_we[hit_way] = line_strb(get_word_off(cpu_req_addr), cpu_req_strb); @@ data_we[hit_way] = line_strb(get_word_off(cpu_req_addr), '1); @@ Store hit ignores the strobe (writes all 4 bytes)
+M2 @@ kill @@ rtl/cache_ctrl.sv @@ cmd_q        <= victim_dirty ? BUS_WB : fill_cmd(cpu_req_we); @@ cmd_q        <= fill_cmd(cpu_req_we); @@ Dirty victim not written back
+M3 @@ kill @@ rtl/cache_ctrl.sv @@ ? make_line_addr(victim_tag_q, get_index(req_addr_q)) @@ ? get_line_addr(req_addr_q) @@ WriteBack to the new line's address instead of the victim's
+M4 @@ kill @@ rtl/cache_ctrl.sv @@ tag_wr_state = MESI_M;\n    end else if (wb_done) @@ tag_wr_state = MESI_E;\n    end else if (wb_done) @@ Store hit leaves the line in E
+M5 @@ kill @@ rtl/cache_ctrl.sv @@ req_we_q ? line_strb(get_word_off(req_addr_q), req_strb_q) : '0 @@ req_we_q ? line_strb('0, req_strb_q) : '0 @@ Store miss merges at word 0, not the store's word
+M6 @@ kill @@ rtl/cache_ctrl.sv @@ req_we_q ? line_strb(get_word_off(req_addr_q), req_strb_q) : '0 @@ '0 @@ Store miss: the fill overwrites the store bytes
+M7 @@ kill @@ rtl/cache_ctrl.sv @@ victim_dirty ? BUS_WB @@ is_valid(tag_rd_state[victim_way]) ? BUS_WB @@ Clean victim also written back
+M8 @@ kill @@ rtl/cache_ctrl.sv @@ assign data_en    = req_hs || fill_hs; @@ assign data_en    = cpu_req_valid || fill_hs; @@ RAM enable not FSM-gated (raw cpu_req_valid with the CPU's address)
+M8 @@ kill @@ rtl/cache_ctrl.sv @@ assign data_addr  = (state_q == IDLE) ? get_index(cpu_req_addr) : get_index(req_addr_q); @@ assign data_addr  = fill_hs ? get_index(req_addr_q) : get_index(cpu_req_addr); @@ (second half of M8)
+M9 @@ kill @@ rtl/cache_ctrl.sv @@ tag_wr_tag   = victim_tag_q;\n      tag_wr_state = MESI_I; @@ tag_wr_tag   = victim_tag_q;\n      tag_wr_state = MESI_M; @@ WriteBack completion leaves the victim in M
+M10 @@ kill @@ rtl/cache_ctrl.sv @@ (mem_resp_shared ? MESI_S : MESI_E) @@ MESI_S @@ Load fill installs S instead of E
+T1 @@ kill @@ tb/env/cpu_agent_pkg.sv @@ constraint c_payload { we -> strb != '0; @@ constraint c_payload { we -> strb inside {[0:15]}; @@ Stimulus may send a store with strobe 0000
+
+# Replacement (Stage 3)
+L1 @@ kill @@ rtl/tag_array.sv @@ lru[lru_wr_index] <= lru_wr_data; @@ lru[lru_wr_index] <= ~lru[lru_wr_index]; @@ LRU flipped on every update instead of set to the other way
+L2 @@ kill @@ rtl/cache_ctrl.sv @@ if (req_hs && hit) begin\n      lru_wr_en @@ if (req_hs && hit && !cpu_req_we) begin\n      lru_wr_en @@ LRU not updated on store hits (loads only)
+L3 @@ kill @@ rtl/cache_ctrl.sv @@ end else if (fill_hs) begin\n      lru_wr_en    = 1'b1; @@ end else if (resp_hs) begin\n      lru_wr_en    = 1'b1; @@ LRU also updated on WriteBack completion
+L4 @@ equiv @@ rtl/cache_ctrl.sv @@ if (!is_valid(tag_rd_state[w])) victim_way @@ if (1'b0) victim_way @@ Victim ignores invalid ways (fill takes the LRU way while another way is invalid)
+L5 @@ kill @@ rtl/cache_ctrl.sv @@     lru_wr_data  = other_way(way_q); @@     lru_wr_data  = way_q; @@ Fill marks the filled way as LRU
+L6 @@ kill @@ rtl/cache_ctrl.sv @@ lru_wr_data  = other_way(hit_way); @@ lru_wr_data  = hit_way; @@ Hit marks the hit way as LRU (evicts the MRU line)
+L7 @@ kill @@ rtl/cache_ctrl.sv @@ end else if (fill_hs) begin\n      lru_wr_en    = 1'b1; @@ end else if (fill_hs) begin\n      lru_wr_en    = 1'b0; @@ LRU not updated on fill
+L8 @@ kill @@ rtl/cache_ctrl.sv @@ lru_wr_index = get_index(cpu_req_addr); @@ lru_wr_index = get_index(req_addr_q); @@ Hit updates the LRU bit of the previous request's set
+W1 @@ kill @@ rtl/cache_ctrl.sv @@ for (int w = WAYS - 1; w >= 0; w--) @@ for (int w = 0; w < WAYS; w++) @@ Victim prefers the highest invalid way
+W2 @@ kill @@ rtl/cache_ctrl.sv @@ : get_word(data_rdata[way_q], get_word_off(req_addr_q)); @@ : get_word(data_rdata[0], get_word_off(req_addr_q)); @@ Hit data always muxed from way 0
+W3 @@ kill @@ rtl/cache_ctrl.sv @@ if (store_hit) data_we[hit_way] @@ if (store_hit) data_we[way_q] @@ Store hit writes the previous request's way
+W4 @@ kill @@ rtl/cache_ctrl.sv @@ for (int unsigned w = 0; w < WAYS; w++)\n      way_hit[w] @@ for (int unsigned w = 0; w < 1; w++)\n      way_hit[w] @@ Tag compare ignores way 1
+W5 @@ kill @@ rtl/cache_ctrl.sv @@ victim_tag_q <= tag_rd_tag[victim_way]; @@ victim_tag_q <= tag_rd_tag[0]; @@ WriteBack address built from way 0's tag

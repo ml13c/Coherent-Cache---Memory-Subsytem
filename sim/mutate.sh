@@ -7,7 +7,8 @@
 #
 # Each mutant is applied to a scratch copy of rtl/ tb/ sim/ (sim/out/mutants/
 # tree_<pid>), never to the repo. It runs tb_top + l1_test at the default WAYS,
-# seed 1; a mutant that survives is rerun with seeds 2 and 3. The checks that
+# seed 1; a mutant that survives is rerun with seeds 2 and 3, then tb_coh +
+# coh_dir_test (two caches, seed 1). The checks that
 # fired are read from the log: UVM message IDs ([DATA], [TRAFFIC], [WAY], ...),
 # assertion labels ([a_...]), covergroup illegal bins and build failures.
 # One result file per mutant goes to sim/out/mutants/results/; the summary
@@ -79,6 +80,17 @@ run_one() {
       break
     fi
   done
+  # Two caches: behavior that only snoops can expose (e.g. an invalid MRU way).
+  if [ "$status" = "survived" ]; then
+    "$tree/sim/run.sh" -t tb_coh -b "mut_coh_$id" -s 1 -p UVM_TESTNAME=coh_dir_test > "$OUT/$id.run.txt" 2>&1
+    log="$tree/sim/out/mut_coh_$id/seed_1.log"
+    if grep -qE 'FAIL .*\((compile|elaborate)' "$OUT/$id.run.txt"; then
+      status="build_failed"; caught=$(cat "$OUT/$id.run.txt")
+    elif grep -q '^FAIL' "$OUT/$id.run.txt"; then
+      status="killed"; caught="coh_dir_test: $(classify "$log")"
+      cp "$log" "$OUT/$id.log"
+    fi
+  fi
   printf '%s\t%s\t%s\t%s\t%s\n' "$id" "$expect" "$status" "$caught" "$desc" > "$RES/$id.txt"
   echo "$id: $status  $caught"
   rm -rf "$tree"

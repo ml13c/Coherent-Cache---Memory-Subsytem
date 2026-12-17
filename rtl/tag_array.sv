@@ -5,6 +5,9 @@
 // no reset because the tag of an I line is never used.
 // lru[s] names the way to evict next in set s. With WAYS = 1 it is always 0 and
 // synthesis removes it.
+// The write port always writes the state; wr_tag_en also writes the tag. Only a
+// fill brings in a new tag. Store hits, snoops and WriteBacks change the state
+// alone, so the tag flops' enables do not depend on the same-cycle hit compare.
 
 module tag_array
   import cache_pkg::*;
@@ -18,8 +21,9 @@ module tag_array
   output mesi_e  rd_state [WAYS],
   output way_t   rd_lru,
 
-  // Tag/state write: one way of one set
+  // State write (and tag write with wr_tag_en): one way of one set
   input  logic   wr_en,
+  input  logic   wr_tag_en,
   input  index_t wr_index,
   input  way_t   wr_way,
   input  tag_t   wr_tag,
@@ -41,7 +45,7 @@ module tag_array
   way_t  lru    [SETS];
 
   always_ff @(posedge clk) begin
-    if (wr_en) tags[wr_index][wr_way] <= wr_tag;
+    if (wr_en && wr_tag_en) tags[wr_index][wr_way] <= wr_tag;
   end
 
   always_ff @(posedge clk) begin

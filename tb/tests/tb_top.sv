@@ -7,6 +7,7 @@
 
 module tb_top;
   import uvm_pkg::*;
+  import cache_pkg::*;
   import l1_test_pkg::*;  // registers the tests with the factory
 
   localparam realtime CLK_PERIOD = 10ns;
@@ -18,12 +19,19 @@ module tb_top;
   cpu_if  cif (.clk, .rst);
   line_if lif (.clk, .rst);
 
+  // One cache alone: the memory is its only partner. The grant follows the
+  // request in the same cycle and there are no snoops.
+  logic bus_req;
+
   l1_cache dut (
     .clk, .rst,
     .cpu_req_valid  (cif.req_valid),  .cpu_req_ready  (cif.req_ready),
     .cpu_req_we     (cif.req_we),     .cpu_req_addr   (cif.req_addr),
     .cpu_req_wdata  (cif.req_wdata),  .cpu_req_strb   (cif.req_strb),
     .cpu_resp_valid (cif.resp_valid), .cpu_resp_rdata (cif.resp_rdata),
+    .bus_req, .bus_gnt(bus_req),
+    .snoop_valid(1'b0), .snoop_cmd(BUS_RD), .snoop_addr('0),
+    .snoop_resp_valid(), .snoop_hit(), .snoop_dirty(), .snoop_rdata(),
     .mem_req_valid  (lif.req_valid),  .mem_req_ready  (lif.req_ready),
     .mem_req_cmd    (lif.req_cmd),    .mem_req_addr   (lif.req_addr),
     .mem_req_wdata  (lif.req_wdata),
@@ -49,8 +57,8 @@ module tb_top;
     .resp_valid(cpu_resp_valid)
   );
 
-  bind tag_array tag_state_sva #(.NAME("l1.tags")) u_state_sva (
-    .clk, .rst, .wr_en, .wr_index, .wr_way, .wr_tag, .wr_state,
+  bind tag_array tag_state_sva #(.NAME("l1.tags"), .SINGLE(1)) u_state_sva (
+    .clk, .rst, .wr_en, .wr_tag_en, .wr_index, .wr_way, .wr_tag, .wr_state,
     .old_tag(tags[wr_index][wr_way]), .old_state(states[wr_index][wr_way]),
     .tags, .states, .lru
   );

@@ -1,24 +1,35 @@
-// cache_ctrl: lookup, hit/miss, miss path and CPU response. All cache policy
-// lives here; tag_array and data_array are storage only.
+// cache_ctrl: lookup, hit/miss, bus transactions, snoop response and CPU
+// response. All cache policy lives here; tag_array and data_array are storage only.
 //
-// Hit (load or store): accept and compare tags in cycle 0, respond in cycle 1.
-//   A load muxes the data RAM output in cycle 1. A store writes its bytes and
-//   sets M at the end of cycle 0.
-// Miss: IDLE -> REQ -> WAIT. REQ sends cmd_q until accepted; WAIT waits for the
-//   response. A dirty victim is written back first: cmd_q = WriteBack, and its
-//   response marks the victim I and sends the FSM back to REQ with the fill
-//   command (BusRd for a load, BusRdX for a store). The fill writes the whole
-//   line once, with a store's bytes merged in, and the CPU response follows.
+// Hit: accept and compare tags in cycle 0, respond in cycle 1. A load hits in
+//   S, E or M and muxes the data RAM output in cycle 1. A store hits only in E or
+//   M: it writes its bytes and sets M at the end of cycle 0. A store to S needs
+//   the bus (BusUpgr) and takes the miss path.
+// Miss: IDLE -> ARB -> REQ -> WAIT. ARB holds bus_req. When bus_gnt arrives the
+//   controller re-reads the set and chooses the command from the state at that
+//   moment (the race rule, docs/architecture.md#races):
+//     line still present (a store to S)  -> BusUpgr
+//     else victim (first invalid, else LRU) is M -> WriteBack, then back to ARB
+//     else                               -> BusRd (load) or BusRdX (store)
+//   REQ sends the command until accepted; WAIT waits for the response. A fill
+//   writes the whole line once, with a store's bytes merged in; an upgrade writes
+//   the store's bytes. The CPU response follows in the next cycle.
+// Snoop: snoop_valid takes the tag read port for one cycle (the CPU waits:
+//   cpu_req_ready is low). The state changes at the end of that cycle (BusRd: any
+//   -> S, BusRdX/BusUpgr: any -> I) and the response follows one cycle later,
+//   with line data read on data array port B. Snoops come only while another
+//   cache owns the bus, so they never meet this cache's REQ or WAIT.
 //
-// WriteBack data is the data RAM's output register. The lookup read in cycle 0
-// leaves the victim set there, and the RAM is enabled only by req_hs (IDLE) and
-// fill_hs (WAIT, not a WriteBack), so nothing can change it while the WriteBack
-// is pending. No line buffer is needed.
-// mem_req_valid comes straight from the state flop, so it cannot depend on ready.
+// WriteBack data is the data RAM's port A output register. The lookup read in
+// cycle 0 leaves the request's set there, and port A is enabled only by an
+// accepted CPU request, a fill or an upgrade, so nothing changes it while a
+// WriteBack is pending. Snoops read port B. No line buffer is needed.
+// mem_req_valid and bus_req come straight from the state flop, so they cannot
+// depend on ready or grant.
 //
 // Replacement: the victim is the first invalid way, else the set's LRU way. The
-// LRU bit is set to the other way (not flipped) on every hit, load or store, at
-// the end of the accept cycle, and on every fill. A WriteBack does not touch it.
+// LRU bit is set to the other way (not flipped) on every CPU hit at the end of the
+// accept cycle, and on every fill or upgrade. WriteBacks and snoops do not touch it.
 
 module cache_ctrl
   import cache_pkg::*;
@@ -36,12 +47,26 @@ module cache_ctrl
   output logic                  cpu_resp_valid,
   output word_t                 cpu_resp_rdata,
 
+  // Bus arbitration
+  output logic                  bus_req,
+  input  logic                  bus_gnt,
+
+  // Snoop port
+  input  logic                  snoop_valid,
+  input  bus_cmd_e              snoop_cmd,
+  input  line_addr_t            snoop_addr,
+  output logic                  snoop_resp_valid,
+  output logic                  snoop_hit,
+  output logic                  snoop_dirty,
+  output line_t                 snoop_rdata,
+
   // Tag array
   output index_t                tag_rd_index,
   input  tag_t                  tag_rd_tag   [WAYS],
   input  mesi_e                 tag_rd_state [WAYS],
   input  way_t                  tag_rd_lru,
   output logic                  tag_wr_en,
+  output logic                  tag_wr_tag_en,
   output index_t                tag_wr_index,
   output way_t                  tag_wr_way,
   output tag_t                  tag_wr_tag,
@@ -56,8 +81,11 @@ module cache_ctrl
   output line_strb_t            data_we    [WAYS],
   output line_t                 data_wdata,
   input  line_t                 data_rdata [WAYS],
+  output logic                  data_b_en,
+  output index_t                data_b_addr,
+  input  line_t                 data_b_rdata [WAYS],
 
-  // Line channel to memory (master)
+  // Line channel to memory or the bus (master)
   output logic                  mem_req_valid,
   input  logic                  mem_req_ready,
   output bus_cmd_e              mem_req_cmd,
@@ -70,9 +98,10 @@ module cache_ctrl
 );
 
   typedef enum logic [1:0] {
-    IDLE,  // accept and look up a request
-    REQ,   // memory request valid, waiting for ready
-    WAIT   // waiting for the memory response
+    IDLE,  // accept and look up a request, or serve a snoop
+    ARB,   // bus_req high, waiting for bus_gnt; the command is chosen at the grant
+    REQ,   // line channel request valid, waiting for ready
+    WAIT   // waiting for the response
   } state_e;
 
   state_e state_q, state_d;
@@ -82,26 +111,39 @@ module cache_ctrl
   logic     req_we_q;
   word_t    req_wdata_q;
   strb_t    req_strb_q;
-  way_t     way_q;             // hit way on a hit, victim/fill way on a miss
-  tag_t     victim_tag_q;      // WriteBack address; the tag read port follows the CPU address
-  bus_cmd_e cmd_q;             // command REQ sends: WriteBack, then the fill
+  way_t     way_q;             // hit way on a hit; victim/fill/upgrade way from the grant on
+  tag_t     victim_tag_q;      // WriteBack address; the tag read port moves on
+  bus_cmd_e cmd_q;             // command chosen at the grant
   logic     resp_from_fill_q;  // response word comes from fill_word_q, not the data RAM
   word_t    fill_word_q;
+  logic     snoop_hit_q;
+  logic     snoop_dirty_q;
+  way_t     snoop_way_q;
 
   // Control registers
   logic     resp_valid_q;
+  logic     snoop_resp_valid_q;
 
-  // Lookup and handshake signals
-  logic             req_hs;
+  // Lookup (one tag read port: snoop, else CPU request in IDLE, else held request)
+  index_t           lk_index;
+  tag_t             lk_tag;
+  logic [WAYS-1:0]  way_hit;
+  logic             hit;
+  way_t             hit_way;
+  mesi_e            hit_state;
+  way_t             victim_way;
+  logic             victim_dirty;
+
+  // Events
+  logic             req_hs;      // CPU request accepted
+  logic             cpu_hit;     // accepted request completes without the bus
+  logic             store_hit;
+  logic             gnt_hs;      // grant seen in ARB: choose the command
+  logic             upgrade;     // at the grant: the line is still here (S), store to it
   logic             resp_hs;
   logic             wb_done;
   logic             fill_hs;
-  logic [WAYS-1:0]  way_hit;
-  logic             hit;
-  logic             store_hit;
-  way_t             hit_way;
-  way_t             victim_way;
-  logic             victim_dirty;
+  logic             upgr_done;
 
   function automatic bus_cmd_e fill_cmd(logic we);
     return we ? BUS_RDX : BUS_RD;
@@ -113,31 +155,39 @@ module cache_ctrl
   endfunction
 
   // ---------------------------------------------------------------------------
-  // Lookup (cycle 0)
+  // Lookup
   // ---------------------------------------------------------------------------
-  assign cpu_req_ready = (state_q == IDLE);
-  assign req_hs        = cpu_req_valid && cpu_req_ready;
-  assign tag_rd_index  = get_index(cpu_req_addr);
+  always_comb begin
+    if (snoop_valid) begin
+      lk_index = line_index(snoop_addr);
+      lk_tag   = line_tag(snoop_addr);
+    end else if (state_q == IDLE) begin
+      lk_index = get_index(cpu_req_addr);
+      lk_tag   = get_tag(cpu_req_addr);
+    end else begin
+      lk_index = get_index(req_addr_q);
+      lk_tag   = get_tag(req_addr_q);
+    end
+  end
+  assign tag_rd_index = lk_index;
 
   always_comb begin
     way_hit = '0;
     for (int unsigned w = 0; w < WAYS; w++)
-      way_hit[w] = is_valid(tag_rd_state[w]) && (tag_rd_tag[w] == get_tag(cpu_req_addr));
+      way_hit[w] = is_valid(tag_rd_state[w]) && (tag_rd_tag[w] == lk_tag);
   end
 
   assign hit = |way_hit;
-  // Stage 6: a store to an S line is not a write hit; it needs BusUpgr.
-  assign store_hit = req_hs && hit && cpu_req_we;
 
   always_comb begin
     hit_way = '0;
     for (int unsigned w = 0; w < WAYS; w++)
       if (way_hit[w]) hit_way = way_t'(w);
   end
+  assign hit_state = tag_rd_state[hit_way];
 
-  // First invalid way (lowest index), else LRU. Without snoops an invalid way is
-  // always the LRU way already (a_lru_on_invalid); a snoop invalidation in Stage 6
-  // can leave an invalid MRU way, and then the first-invalid rule matters.
+  // First invalid way (lowest index), else LRU. A snoop can invalidate the MRU
+  // way; first-invalid then keeps the LRU line, which is still in use.
   always_comb begin
     victim_way = tag_rd_lru;
     for (int w = WAYS - 1; w >= 0; w--)
@@ -146,52 +196,75 @@ module cache_ctrl
   assign victim_dirty = is_dirty(tag_rd_state[victim_way]);
 
   // ---------------------------------------------------------------------------
+  // Events
+  // ---------------------------------------------------------------------------
+  assign cpu_req_ready = (state_q == IDLE) && !snoop_valid;  // a snoop wins the lookup
+  assign req_hs        = cpu_req_valid && cpu_req_ready;
+  assign cpu_hit       = hit && !(cpu_req_we && hit_state == MESI_S);
+  assign store_hit     = req_hs && cpu_hit && cpu_req_we;
+
+  assign gnt_hs        = (state_q == ARB) && bus_gnt;
+  assign upgrade       = hit && req_we_q;
+
+  // Every transaction ends with a response in WAIT; cmd_q tells them apart.
+  assign resp_hs       = mem_resp_valid && mem_resp_ready;
+  assign wb_done       = resp_hs && (cmd_q == BUS_WB);
+  assign upgr_done     = resp_hs && (cmd_q == BUS_UPGR);
+  assign fill_hs       = resp_hs && (cmd_q == BUS_RD || cmd_q == BUS_RDX);
+
+  // ---------------------------------------------------------------------------
   // FSM
   // ---------------------------------------------------------------------------
-  // Both a WriteBack and a fill end with a response in WAIT; cmd_q tells them apart.
-  assign resp_hs = mem_resp_valid && mem_resp_ready;
-  assign wb_done = resp_hs && (cmd_q == BUS_WB);
-  assign fill_hs = resp_hs && (cmd_q != BUS_WB);
-
   always_comb begin
     state_d = state_q;
     unique case (state_q)
-      IDLE: if (req_hs && !hit) state_d = REQ;
-      REQ:  if (mem_req_ready)  state_d = WAIT;
-      WAIT: if (wb_done)        state_d = REQ;   // victim written back: request the fill
-            else if (fill_hs)   state_d = IDLE;
+      IDLE: if (req_hs && !cpu_hit)        state_d = ARB;
+      ARB:  if (bus_gnt)                   state_d = REQ;
+      REQ:  if (mem_req_ready)             state_d = WAIT;
+      WAIT: if (wb_done)                   state_d = ARB;   // victim written back: ask again for the fill
+            else if (fill_hs || upgr_done) state_d = IDLE;
     endcase
   end
 
   always_ff @(posedge clk) begin
     if (rst) begin
-      state_q      <= IDLE;
-      resp_valid_q <= 1'b0;
+      state_q            <= IDLE;
+      resp_valid_q       <= 1'b0;
+      snoop_resp_valid_q <= 1'b0;
     end else begin
-      state_q      <= state_d;
-      resp_valid_q <= (req_hs && hit) || fill_hs;
+      state_q            <= state_d;
+      resp_valid_q       <= (req_hs && cpu_hit) || fill_hs || upgr_done;
+      snoop_resp_valid_q <= snoop_valid;
     end
   end
 
   always_ff @(posedge clk) begin
     if (req_hs) begin
-      req_addr_q   <= cpu_req_addr;
-      req_we_q     <= cpu_req_we;
-      req_wdata_q  <= cpu_req_wdata;
-      req_strb_q   <= cpu_req_strb;
-      way_q        <= hit ? hit_way : victim_way;
+      req_addr_q  <= cpu_req_addr;
+      req_we_q    <= cpu_req_we;
+      req_wdata_q <= cpu_req_wdata;
+      req_strb_q  <= cpu_req_strb;
+      way_q       <= hit_way;  // a miss replaces it at the grant
+    end
+    if (gnt_hs) begin
+      way_q        <= upgrade ? hit_way : victim_way;
       victim_tag_q <= tag_rd_tag[victim_way];
-      cmd_q        <= victim_dirty ? BUS_WB : fill_cmd(cpu_req_we);
-    end else if (wb_done) begin
-      cmd_q        <= fill_cmd(req_we_q);
+      cmd_q        <= upgrade      ? BUS_UPGR :
+                      victim_dirty ? BUS_WB   : fill_cmd(req_we_q);
     end
     if (fill_hs) fill_word_q <= get_word(mem_resp_rdata, get_word_off(req_addr_q));
     resp_from_fill_q <= fill_hs;
+    if (snoop_valid) begin
+      snoop_hit_q   <= hit;
+      snoop_dirty_q <= hit && is_dirty(hit_state);
+      snoop_way_q   <= hit_way;
+    end
   end
 
   // ---------------------------------------------------------------------------
-  // Memory request (REQ) and response (WAIT)
+  // Bus request, line channel request (REQ) and response (WAIT)
   // ---------------------------------------------------------------------------
+  assign bus_req        = (state_q == ARB);
   assign mem_req_valid  = (state_q == REQ);
   assign mem_req_cmd    = cmd_q;
   assign mem_req_addr   = (cmd_q == BUS_WB) ? make_line_addr(victim_tag_q, get_index(req_addr_q))
@@ -200,62 +273,87 @@ module cache_ctrl
   assign mem_resp_ready = (state_q == WAIT);
 
   // ---------------------------------------------------------------------------
-  // Arrays
-  //   data: lookup read and store-hit write in IDLE, fill write in WAIT
-  //   tags: store hit -> M, WriteBack done -> victim I, fill -> E/S (load) or M (store)
+  // Snoop response (cycle after snoop_valid)
   // ---------------------------------------------------------------------------
-  assign data_en    = req_hs || fill_hs;  // FSM-gated: never enabled in REQ or during a WriteBack
+  assign snoop_resp_valid = snoop_resp_valid_q;
+  assign snoop_hit        = snoop_hit_q;
+  assign snoop_dirty      = snoop_dirty_q;
+  assign snoop_rdata      = data_b_rdata[snoop_way_q];
+
+  // ---------------------------------------------------------------------------
+  // Arrays
+  //   data port A: lookup read and store-hit write in IDLE; fill or upgrade write in WAIT
+  //   data port B: snoop read
+  //   tags: snoop -> S/I, store hit -> M, WriteBack done -> victim I,
+  //         fill -> new tag in E/S (load) or M (store), upgrade -> M
+  // ---------------------------------------------------------------------------
+  assign data_en    = req_hs || fill_hs || upgr_done;  // never in ARB/REQ: the WriteBack line stays
   assign data_addr  = (state_q == IDLE) ? get_index(cpu_req_addr) : get_index(req_addr_q);
-  assign data_wdata = (state_q == IDLE)
-                    ? {WORDS_PER_LINE{cpu_req_wdata}}
-                    : merge_line(mem_resp_rdata, req_wdata_q,
+  assign data_wdata = (state_q == IDLE)    ? {WORDS_PER_LINE{cpu_req_wdata}} :
+                      (cmd_q == BUS_UPGR)  ? {WORDS_PER_LINE{req_wdata_q}}   :
+                      merge_line(mem_resp_rdata, req_wdata_q,
                                  req_we_q ? line_strb(get_word_off(req_addr_q), req_strb_q) : '0);
 
   always_comb begin
     for (int unsigned w = 0; w < WAYS; w++) data_we[w] = '0;
     if (store_hit) data_we[hit_way] = line_strb(get_word_off(cpu_req_addr), cpu_req_strb);
     if (fill_hs)   data_we[way_q]   = '1;
+    if (upgr_done) data_we[way_q]   = line_strb(get_word_off(req_addr_q), req_strb_q);
   end
 
+  assign data_b_en   = snoop_valid;
+  assign data_b_addr = line_index(snoop_addr);
+
+  // One write port. A snoop excludes the CPU events (no accept during a snoop, no
+  // own transaction while another cache owns the bus), and only one of the
+  // response events can happen per cycle.
   always_comb begin
-    tag_wr_en    = 1'b0;
-    tag_wr_index = get_index(req_addr_q);
-    tag_wr_way   = way_q;
-    tag_wr_tag   = get_tag(req_addr_q);
-    tag_wr_state = MESI_I;
-    if (store_hit) begin
+    tag_wr_en     = 1'b0;
+    tag_wr_tag_en = 1'b0;
+    tag_wr_index  = get_index(req_addr_q);
+    tag_wr_way    = way_q;
+    tag_wr_tag    = get_tag(req_addr_q);
+    tag_wr_state  = MESI_I;
+    if (snoop_valid) begin
+      tag_wr_en    = hit;
+      tag_wr_index = lk_index;
+      tag_wr_way   = hit_way;
+      tag_wr_state = (snoop_cmd == BUS_RD) ? MESI_S : MESI_I;
+    end else if (store_hit) begin
       tag_wr_en    = 1'b1;
       tag_wr_index = get_index(cpu_req_addr);
       tag_wr_way   = hit_way;
-      tag_wr_tag   = get_tag(cpu_req_addr);
       tag_wr_state = MESI_M;
     end else if (wb_done) begin
       tag_wr_en    = 1'b1;
-      tag_wr_tag   = victim_tag_q;
       tag_wr_state = MESI_I;
     end else if (fill_hs) begin
+      tag_wr_en     = 1'b1;
+      tag_wr_tag_en = 1'b1;
+      tag_wr_state  = req_we_q ? MESI_M : (mem_resp_shared ? MESI_S : MESI_E);
+    end else if (upgr_done) begin
       tag_wr_en    = 1'b1;
-      tag_wr_state = req_we_q ? MESI_M : (mem_resp_shared ? MESI_S : MESI_E);
+      tag_wr_state = MESI_M;
     end
   end
 
   // LRU: the way just used becomes MRU, so the other way is next to go.
-  // A hit (IDLE) and a fill (WAIT) never happen in the same cycle.
+  // A hit (IDLE) and a fill or upgrade (WAIT) never happen in the same cycle.
   always_comb begin
     lru_wr_en    = 1'b0;
     lru_wr_index = get_index(req_addr_q);
     lru_wr_data  = other_way(way_q);
-    if (req_hs && hit) begin
+    if (req_hs && cpu_hit) begin
       lru_wr_en    = 1'b1;
       lru_wr_index = get_index(cpu_req_addr);
       lru_wr_data  = other_way(hit_way);
-    end else if (fill_hs) begin
+    end else if (fill_hs || upgr_done) begin
       lru_wr_en    = 1'b1;
     end
   end
 
   // ---------------------------------------------------------------------------
-  // CPU response (cycle after a hit or a fill). Store responses carry no data.
+  // CPU response (cycle after a hit, fill or upgrade). Store responses carry no data.
   // ---------------------------------------------------------------------------
   assign cpu_resp_valid = resp_valid_q;
   assign cpu_resp_rdata = resp_from_fill_q ? fill_word_q

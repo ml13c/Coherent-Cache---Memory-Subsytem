@@ -15,6 +15,7 @@ package cache_pkg;
   localparam int unsigned LINE_BYTES = 32;           // bytes per cache line
   localparam int unsigned SETS       = 64;           // sets per cache
   localparam int unsigned WAYS       = `CACHE_WAYS;  // ways per set
+  localparam int unsigned N_CACHES   = 2;            // caches on the snoop bus
 
   // ---------------------------------------------------------------------------
   // Derived widths
@@ -33,6 +34,7 @@ package cache_pkg;
 
   // $clog2(1) = 0 would give a zero-width type; a 1-way cache keeps a 1-bit way index tied to 0.
   localparam int unsigned WAY_W          = (WAYS > 1) ? $clog2(WAYS) : 1;
+  localparam int unsigned CACHE_ID_W     = $clog2(N_CACHES);              // 1
 
   // ---------------------------------------------------------------------------
   // Types
@@ -47,6 +49,7 @@ package cache_pkg;
   typedef logic [STRB_W-1:0]      strb_t;
   typedef logic [LINE_W-1:0]      line_t;
   typedef logic [LINE_BYTES-1:0]  line_strb_t;  // one write enable per byte of a line
+  typedef logic [CACHE_ID_W-1:0]  cache_id_t;   // which cache owns the bus
 
   // Line state. I = 00 so the reset value means invalid.
   typedef enum logic [1:0] {
@@ -88,6 +91,15 @@ package cache_pkg;
   // Rebuild a line address from a stored tag and its set, e.g. for a victim writeback.
   function automatic line_addr_t make_line_addr(tag_t t, index_t i);
     return {t, i};
+  endfunction
+
+  // Tag and set of a line address (snoops carry line addresses).
+  function automatic tag_t line_tag(line_addr_t la);
+    return la[LINE_ADDR_W-1 -: TAG_W];
+  endfunction
+
+  function automatic index_t line_index(line_addr_t la);
+    return la[INDEX_W-1:0];
   endfunction
 
   // ---------------------------------------------------------------------------

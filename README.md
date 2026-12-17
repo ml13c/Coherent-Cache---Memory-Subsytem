@@ -23,8 +23,8 @@ flowchart LR
 | 0 | Architecture spec, package, memory model, handshake assertions | Done |
 | 1 | Direct-mapped read path, reference model | Done |
 | 2 | Write-back, write-allocate, byte strobes, dirty eviction | Done |
-| 3 | 2-way set associative, LRU | Done, in review |
-| 4 | UVM environment, coverage, mutation testing | – |
+| 3 | 2-way set associative, LRU | Done |
+| 4 | UVM environment, coverage, mutation testing | Done, in review |
 | 5 | Synthesis of `l1_cache` | – |
 | 6 | Two caches, atomic snooping bus, MSI | – |
 | 7 | E state, race handling, coherence stress | – |
@@ -39,23 +39,25 @@ flowchart LR
 | 1 | 24/24 runs pass. Loads: 3,008 per run, 0 mismatches, 3 memory configs × 3–5 seeds. 8/8 planted RTL bugs caught |
 | 2 | 30/30 runs pass. 3,017 requests per run (40%, 0% and 100% stores), 0 mismatches, every WriteBack checked for address and data, all 15 strobe patterns covered. 11/11 planted bugs caught |
 | 3 | 47/47 runs pass, every L1 config at `WAYS` = 1 and 2. 3,030 requests per run, 0 mismatches, way and victim checked on every request, victim (way × clean/dirty × load/store) and hit-way × LRU coverage 100%. 12/13 planted bugs caught; the 13th is equivalent until snoops exist (Stage 6) |
+| 4 | 49/49 runs pass on a UVM environment (CPU agent, line monitor, scoreboard wrapping the reference model, coverage). Merged functional coverage 100% at `WAYS` = 1 and 2 (6 covergroups). Mutation testing: 31/31 killable planted bugs caught, 1 equivalent until Stage 6 |
 
 Same stimulus at both widths (`sim/compare_ways.sh`, `l1` config, 3,000 random requests, seeds 1–5):
 
 | | 1 way | 2 ways |
 | --- | --- | --- |
-| Eviction (conflict + capacity) misses | 1,636–1,664 | 1,300–1,335 (−20 to −21%) |
-| Memory reads | 1,715–1,743 | 1,432–1,468 (−16 to −17%) |
+| Eviction (conflict + capacity) misses | 1,614–1,790 | 1,275–1,423 (−19 to −22%) |
+| Memory reads | 1,693–1,869 | 1,408–1,556 (−15 to −18%) |
 
 ## How to Run
 
 Requires Vivado 2025.2 (xsim) and bash (Git Bash on Windows). The scripts find Vivado through `VIVADO_BIN`, then `PATH`, then the default Windows install.
 
 ```
-sim/regress.sh                                   # full regression
-sim/run.sh -t tb_mem_model -s 7 -p MAX_LAT=20    # one test, seed 7, one plusarg
-sim/run.sh -t tb_l1 -s 3 -p STORE_PCT=100        # L1 test, stores only (2-way default)
-sim/run.sh -t tb_l1 -d CACHE_WAYS=1              # L1 test, direct-mapped
+sim/regress.sh                                   # full regression + merged coverage
+sim/run.sh -t tb_top -p UVM_TESTNAME=l1_test -s 3 -p STORE_PCT=100   # L1, stores only
+sim/run.sh -t tb_top -p UVM_TESTNAME=l1_test -d CACHE_WAYS=1         # L1, direct-mapped
+sim/run.sh -t tb_mem_model -s 7 -p MAX_LAT=20    # memory model test
+sim/mutate.sh                                    # mutation testing (sim/mutants.list)
 sim/compare_ways.sh l1                           # 1-way vs 2-way misses, after a regression
 ```
 

@@ -1,17 +1,19 @@
 // tb_l1: test of one l1_cache against the reference model (model_pkg).
 //
-// Directed phase, set of A (direct-mapped):
-//   loads:  cold miss, hits, conflict miss, re-miss, back-to-back hits
-//   stores: hit on an E line (E -> M) with a back-to-back load of the same word,
-//           eviction of that line (dirty WriteBack, then BusRd), store miss with a
-//           clean victim (no WriteBack) and a partial strobe (merge into the fill),
-//           store miss with a dirty victim (WriteBack, then BusRdX), load miss
-//           with a dirty victim, and reloads of every written word.
-//   Its hit and WriteBack patterns are also checked against fixed lists, which
-//   validates the reference model itself.
+// Directed phase:
+//   Set of A, two lines A and CONFLICT. Direct-mapped this is a conflict test:
+//   loads (cold miss, hits, conflict miss, re-miss, back-to-back hits), a store
+//   hit on E with a back-to-back load, dirty and clean evictions, a store miss
+//   merging a partial strobe into the fill, reloads of every written word.
+//   At 2 ways both lines fit, so after the two cold misses everything hits.
+//   Set of X, three lines T0, T1, T2 (LRU sequence): the victim must be the least
+//   recently used line, where store hits count as uses; dirty victims of a load
+//   and of a store miss.
+//   The hit, WriteBack and way patterns are checked against fixed lists per WAYS,
+//   which validates the reference model itself.
 // Random phase: STORE_PCT% stores with random non-zero strobes, addresses from
-// four modes (hot lines, same-index conflict, sequential, uniform), about half
-// issued back-to-back.
+// five modes (hot lines, same-index conflict, LRU sets of 3 lines, sequential,
+// uniform), about half issued back-to-back.
 //
 // Checks per request:
 //   - a load returns the architectural value (every earlier store applied)
@@ -19,6 +21,8 @@
 //   - memory traffic is exactly the predicted list: a WriteBack of the victim
 //     (address and data) if it was dirty, then BusRd/BusRdX of the line; nothing
 //     on a hit. A missing or an extra request both fail.
+//   - white-box: the way the controller used (hit way, or victim/fill way) is the
+//     model's way. Read with $sampled, i.e. its value before the response edge.
 // Protocol and line-state assertions are bound into l1_cache and tag_array.
 // Plusargs: +N_REQ= +STORE_PCT= +MIN_LAT= +MAX_LAT= +REQ_READY_PCT=
 
@@ -30,6 +34,8 @@ module tb_l1;
   localparam realtime     CLK_PERIOD = 10ns;
   localparam int unsigned TIMEOUT    = 1000;  // cycles waiting on one handshake = hang
   localparam int unsigned N_HOT      = 4;
+  localparam int unsigned N_LRU_SETS = 2;     // LRU address mode: sets ...
+  localparam int unsigned N_LRU_TAGS = 3;     // ... each cycling over WAYS+1 lines
 
   logic clk = 1'b0;
   logic rst = 1'b1;
@@ -68,7 +74,12 @@ module tb_l1;
 
   bind tag_array tag_state_sva #(.NAME("l1.tags")) u_state_sva (
     .clk, .rst, .wr_en, .wr_index, .wr_way, .wr_tag, .wr_state,
-    .old_tag(tags[wr_index][wr_way]), .old_state(states[wr_index][wr_way])
+    .old_tag(tags[wr_index][wr_way]), .old_state(states[wr_index][wr_way]),
+    .tags, .states, .lru
+  );
+
+  bind cache_ctrl lookup_sva #(.NAME("l1.ctrl")) u_lookup_sva (
+    .clk, .rst, .cpu_req_valid, .way_hit
   );
 
   mem_model   mem;
@@ -91,10 +102,12 @@ module tb_l1;
   mem_req_t        seen[$];      // memory requests since the last CPU response
   logic            hit_log[$];   // predicted hit per access, in order
   logic            wb_log[$];    // predicted WriteBack per access, in order
+  way_t            way_log[$];   // predicted way per access, in order
   longint unsigned cycle;
   int unsigned     n_req     = 3000;
   int unsigned     store_pct = 40;
   int unsigned     errors;
+  int unsigned     dirty_after_directed;  // dirty lines the directed phase leaves behind
 
   // Whole run
   int unsigned n_issued, n_resp, tot_fill, tot_wb;
@@ -114,6 +127,25 @@ module tb_l1;
     }
   endgroup
   strb_cg strb_cov = new();
+
+  // Victim way x clean/dirty x the access that evicted it. Sampled at every
+  // miss that replaces a valid line.
+  covergroup victim_cg with function sample(way_t way, logic dirty, logic we);
+    cp_way:   coverpoint way   { bins w[] = {[0:WAYS-1]}; }
+    cp_dirty: coverpoint dirty { bins clean = {0}; bins dirty = {1}; }
+    cp_we:    coverpoint we    { bins load = {0};  bins store = {1}; }
+    x_victim: cross cp_way, cp_dirty, cp_we;
+  endgroup
+  victim_cg victim_cov = new();
+
+  // Hit way x the set's LRU bit before the hit: hits on the LRU way and on the
+  // MRU way, in each way.
+  covergroup lru_hit_cg with function sample(way_t way, way_t lru);
+    cp_way: coverpoint way { bins w[] = {[0:WAYS-1]}; }
+    cp_lru: coverpoint lru { bins l[] = {[0:WAYS-1]}; }
+    x_hit:  cross cp_way, cp_lru;
+  endgroup
+  lru_hit_cg lru_hit_cov = new();
 
   // ---------------------------------------------------------------------------
   // Monitors. Memory requests and CPU responses are watched by separate
@@ -147,12 +179,15 @@ module tb_l1;
         p.we    = cif.mon_cb.req_we;
         p.cycle = cycle;
         p.pred  = model.access(p.addr, p.we);
+        if (p.pred.hit)   lru_hit_cov.sample(p.pred.way, p.pred.lru);
+        if (p.pred.evict) victim_cov.sample(p.pred.way, p.pred.wb, p.we);
         if (p.we) begin
           model.store(p.addr, cif.mon_cb.req_wdata, cif.mon_cb.req_strb);
           strb_cov.sample(cif.mon_cb.req_strb);
         end
         hit_log.push_back(p.pred.hit);
         wb_log.push_back(p.pred.wb);
+        way_log.push_back(p.pred.way);
         pending.push_back(p);
       end
     end
@@ -191,6 +226,14 @@ module tb_l1;
 
     if (p.pred.hit && cycle - p.cycle != 1)
       fail($sformatf("%s: hit answered after %0d cycles, expected 1", what, cycle - p.cycle));
+
+    // White-box way check: way_q holds the request's way until the next accept,
+    // which can be this same edge, so read its value from before the edge.
+    // Stage 4: the monitor reads this through a probe interface instead.
+    if ($sampled(dut.u_ctrl.way_q) !== p.pred.way)
+      fail($sformatf("%s: %s way %0d, expected way %0d (LRU was %0d)", what,
+                     p.pred.hit ? "hit in" : "filled", $sampled(dut.u_ctrl.way_q),
+                     p.pred.way, p.pred.lru));
 
     // Traffic: exactly the predicted requests, in order.
     if (p.pred.wb)   exp_reqs.push_back('{BUS_WB, p.pred.evict_addr, p.pred.wb_data});
@@ -274,16 +317,22 @@ module tb_l1;
   endfunction
 
   addr_t hot[N_HOT];
+  index_t lru_set[N_LRU_SETS];
+  tag_t   lru_tag[N_LRU_TAGS];
 
   // Next random address. Modes: hot lines (hits), same index as the previous
-  // address with a new tag (conflict misses), sequential, uniform.
+  // address with a new tag (conflict misses), LRU sets (3 lines competing for
+  // one set: hits and misses both depend on the LRU choice), sequential, uniform.
   function automatic addr_t next_addr(addr_t prev);
     int unsigned mode = $urandom_range(99);
     tag_t        t;
 
-    if (mode < 35) begin
+    if (mode < 20) begin
+      return aligned({lru_tag[$urandom_range(N_LRU_TAGS - 1)],
+                      lru_set[$urandom_range(N_LRU_SETS - 1)], OFFSET_W'($urandom())});
+    end else if (mode < 45) begin
       return aligned(hot[$urandom_range(N_HOT - 1)] | addr_t'($urandom_range(LINE_BYTES - 1)));
-    end else if (mode < 55) begin
+    end else if (mode < 60) begin
       // Half the time flip exactly one tag bit: a tag compare that ignores any
       // single bit only fails when two tags differ in just that bit. Otherwise a
       // nonzero offset guarantees a different tag without a retry loop
@@ -316,15 +365,26 @@ module tb_l1;
   // ---------------------------------------------------------------------------
   // Test
   // ---------------------------------------------------------------------------
-  localparam addr_t A        = 32'h0000_1040;
-  localparam addr_t CONFLICT = A + SETS * LINE_BYTES;  // same set, next tag
-  //                       loads                     stores
-  logic exp_hits[] = '{0, 1, 1, 0, 0, 1, 1, 1,   1, 1, 0, 0, 1, 1, 0, 0, 1};
-  logic exp_wbs[]  = '{0, 0, 0, 0, 0, 0, 0, 0,   0, 0, 1, 0, 0, 0, 1, 1, 0};
+  localparam addr_t A        = 32'h0000_1040;            // set 2
+  localparam addr_t CONFLICT = A + SETS * LINE_BYTES;    // same set, next tag
+  localparam addr_t T0       = 32'h0000_00A0;            // set 5, unused above
+  localparam addr_t T1       = T0 + 1 * SETS * LINE_BYTES;
+  localparam addr_t T2       = T0 + 2 * SETS * LINE_BYTES;
+
+  // Expected per directed access, one list per WAYS.
+  //                       A/CONFLICT loads          A/CONFLICT stores                   LRU sequence (T0, T1, T2)
+  logic exp_hits_w1[] = '{0, 1, 1, 0, 0, 1, 1, 1,   1, 1, 0, 0, 1, 1, 0, 0, 1,   0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 1, 0};
+  logic exp_wbs_w1[]  = '{0, 0, 0, 0, 0, 0, 0, 0,   0, 0, 1, 0, 0, 0, 1, 1, 0,   0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 1};
+  logic exp_hits_w2[] = '{0, 1, 1, 0, 1, 1, 1, 1,   1, 1, 1, 1, 1, 1, 1, 1, 1,   0, 0, 1, 0, 1, 0, 1, 1, 1, 0, 0, 1, 0};
+  logic exp_wbs_w2[]  = '{0, 0, 0, 0, 0, 0, 0, 0,   0, 0, 0, 0, 0, 0, 0, 0, 0,   0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0};
+  int   exp_ways_w2[] = '{0, 0, 0, 1, 0, 0, 0, 0,   0, 0, 1, 0, 0, 0, 1, 0, 0,   0, 1, 0, 1, 0, 1, 1, 0, 0, 1, 0, 0, 1};
 
   initial begin
     addr_t a;
     bit    we;
+    logic  exp_hits[];
+    logic  exp_wbs[];
+    int    exp_ways[];
 
     mem   = new(lif);
     model = new();
@@ -369,8 +429,33 @@ module tb_l1;
     store(CONFLICT + 8, 32'h5566_7788, 4'b1000);  // dirty victim A: WriteBack A, BusRdX
     load(A);                                  // dirty victim CONFLICT: WriteBack, BusRd
     load(A + 16);                             // hit: merged bytes after a second round trip
+
+    // Directed phase: LRU sequence on set 5. Comments give the 2-way behavior
+    // (way, and the LRU bit after the access).
+    load(T0);                                 // cold, first invalid way 0; LRU 1
+    load(T1);                                 // cold, first invalid way 1; LRU 0
+    load(T0);                                 // hit 0; LRU 1
+    load(T2);                                 // evicts T1 (LRU), not T0; way 1, LRU 0
+    load(T0);                                 // hit 0; LRU 1
+    load(T1);                                 // evicts T2; way 1, LRU 0
+    store(T1 + 4, 32'hC0DE_0001, 4'b1111);    // store hit 1: T1 M; LRU 0
+    store(T0 + 8, 32'hC0DE_0002, 4'b0011);    // store hit 0: T0 M; LRU 1 (a store is a use)
+    load(T0);                                 // hit 0; LRU 1 (set to other, not flipped)
+    load(T2);                                 // dirty victim T1: WriteBack, BusRd; way 1, LRU 0
+    store(T1, 32'hC0DE_0003, 4'b1001);        // dirty victim T0: WriteBack, BusRdX + merge; way 0
+    load(T1 + 4);                             // hit: the first store survived its WriteBack
+    load(T0 + 8);                             // clean victim T2; T0's store came back from memory
     drain();
 
+    if (WAYS == 1) begin
+      exp_hits = exp_hits_w1;
+      exp_wbs  = exp_wbs_w1;
+      exp_ways = new[exp_hits_w1.size()];     // all way 0
+    end else begin
+      exp_hits = exp_hits_w2;
+      exp_wbs  = exp_wbs_w2;
+      exp_ways = exp_ways_w2;
+    end
     if (hit_log.size() != exp_hits.size()) begin
       fail($sformatf("Directed: %0d accesses logged, expected %0d", hit_log.size(), exp_hits.size()));
     end else begin
@@ -379,13 +464,19 @@ module tb_l1;
           fail($sformatf("Directed access %0d: model predicted hit=%b, expected %b", i, hit_log[i], exp_hits[i]));
         if (wb_log[i] !== exp_wbs[i])
           fail($sformatf("Directed access %0d: model predicted WriteBack=%b, expected %b", i, wb_log[i], exp_wbs[i]));
+        if (way_log[i] !== way_t'(exp_ways[i]))
+          fail($sformatf("Directed access %0d: model predicted way %0d, expected %0d", i, way_log[i], exp_ways[i]));
       end
     end
     print_stats("directed");
+    dirty_after_directed = model.n_dirty();
     clear_phase_stats();
 
     // Random phase
     foreach (hot[i]) hot[i] = {get_line_addr(addr_t'($urandom())), OFFSET_W'(0)};
+    foreach (lru_set[i]) lru_set[i] = index_t'($urandom());
+    lru_tag[0] = tag_t'($urandom());
+    for (int unsigned i = 1; i < N_LRU_TAGS; i++) lru_tag[i] = lru_tag[0] + tag_t'(i);  // distinct
     a = aligned($urandom());
     for (int unsigned n = 0; n < n_req; n++) begin
       a  = next_addr(a);
@@ -398,6 +489,9 @@ module tb_l1;
     print_stats("random");
     $display("STATS run: requests=%0d fills=%0d writebacks=%0d mem_reads=%0d mem_writes=%0d strobe_coverage=%0.1f%%",
              n_issued, tot_fill, tot_wb, mem.n_reads, mem.n_writes, strb_cov.get_coverage());
+    $display("STATS coverage: victim way x dirty x op=%0.1f%% (way %0.1f%%, dirty %0.1f%%) hit way x LRU=%0.1f%%",
+             victim_cov.x_victim.get_coverage(), victim_cov.cp_way.get_coverage(),
+             victim_cov.cp_dirty.get_coverage(), lru_hit_cov.x_hit.get_coverage());
 
     // Whole run
     require(n_resp == n_issued,        "every request answered");
@@ -407,6 +501,11 @@ module tb_l1;
     require(n_cold > 0,                "cold miss");
     require(n_clean_evict + n_wb_ld + n_wb_st > 0, "conflict miss");
     require(n_b2b > 0,                 "back-to-back request");
+    // Whole run (coverage is not cleared after the directed phase)
+    require(victim_cov.cp_way.get_coverage() == 100.0, "eviction from every way");
+    require(lru_hit_cov.x_hit.get_coverage() == 100.0, "hit in every way with every LRU value");
+    if (store_pct > 0)
+      require(victim_cov.cp_dirty.get_coverage() == 100.0, "clean and dirty evictions");
     if (store_pct < 100) begin
       require(n_ld_hit > 0,            "load hit");
       require(n_ld_miss > 0,           "load miss");
@@ -422,9 +521,14 @@ module tb_l1;
     if (store_pct > 0 && store_pct < 100) begin
       require(n_wb_ld > 0,             "dirty eviction by a load miss");
       require(n_clean_evict > 0,       "clean eviction");
+      require(victim_cov.x_victim.get_coverage() == 100.0, "every victim way x clean/dirty x load/store");
     end
+    // Without random stores, only lines the directed phase left dirty can be
+    // written back (at WAYS=2 it leaves some; at WAYS=1 none).
     if (store_pct == 0)
-      require(n_wb_ld + n_wb_st == 0,  "no WriteBack without stores");
+      require(n_wb_ld + n_wb_st <= dirty_after_directed,
+              $sformatf("no WriteBack beyond the %0d dirty lines left by the directed phase",
+                        dirty_after_directed));
 
     if (errors == 0) $display("TEST PASSED: tb_l1");
     else             $fatal(1, "TEST FAILED: tb_l1, %0d errors", errors);

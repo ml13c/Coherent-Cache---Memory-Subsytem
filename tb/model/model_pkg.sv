@@ -5,8 +5,9 @@
 //      contents or replacement policy.
 //   2. Traffic: access predicts hit or miss, the WriteBack of a dirty victim and
 //      the fill, from a shadow copy of the cache's tags and dirty bits.
-// v2 (Stage 2): loads and stores, write-back, write-allocate, direct-mapped.
-// Stage 3 adds LRU. Wrapped by the UVM scoreboard in Stage 4.
+// v2 (Stage 2): loads and stores, write-back, write-allocate.
+// v3 (Stage 3): WAYS ways, victim = first invalid way, else LRU; the LRU bit is
+// set to the other way on every hit and fill. Wrapped by the UVM scoreboard in Stage 4.
 
 package model_pkg;
   import cache_pkg::*;
@@ -16,6 +17,7 @@ package model_pkg;
   typedef struct packed {
     logic       hit;
     way_t       way;         // hit way, or the way the fill goes to
+    way_t       lru;         // the set's LRU bit before this access
     logic       fill;        // a fill is expected
     bus_cmd_e   fill_cmd;    // BusRd (load) or BusRdX (store)
     line_addr_t fill_addr;
@@ -30,6 +32,7 @@ package model_pkg;
     local logic  valid [SETS][WAYS];
     local logic  dirty [SETS][WAYS];
     local tag_t  tags  [SETS][WAYS];
+    local way_t  lru   [SETS];        // way to evict next
     local word_t arch  [addr_t];  // words written by stores, keyed by word address
 
     function new();
@@ -41,6 +44,7 @@ package model_pkg;
         valid[s][w] = 1'b0;
         dirty[s][w] = 1'b0;
       end
+      foreach (lru[s]) lru[s] = '0;
       arch.delete();
     endfunction
 
@@ -71,11 +75,13 @@ package model_pkg;
       index_t  i = get_index(a);
       tag_t    t = get_tag(a);
 
+      r.lru = lru[i];
       for (int unsigned w = 0; w < WAYS; w++) begin
         if (valid[i][w] && tags[i][w] == t) begin
           r.hit = 1'b1;
           r.way = way_t'(w);
           if (we) dirty[i][w] = 1'b1;
+          lru[i] = other_way(r.way);
           return r;
         end
       end
@@ -91,12 +97,27 @@ package model_pkg;
       valid[i][r.way] = 1'b1;
       dirty[i][r.way] = we;
       tags[i][r.way]  = t;
+      lru[i]          = other_way(r.way);
       return r;
     endfunction
 
-    // Direct-mapped: way 0. Stage 3: first invalid way, else LRU.
+    // Number of dirty lines in the cache: WriteBacks still owed to memory.
+    function int unsigned n_dirty();
+      int unsigned n = 0;
+      foreach (valid[s, w]) if (valid[s][w] && dirty[s][w]) n++;
+      return n;
+    endfunction
+
+    // First invalid way, else LRU.
     local function way_t victim(index_t i);
-      return '0;
+      for (int unsigned w = 0; w < WAYS; w++)
+        if (!valid[i][w]) return way_t'(w);
+      return lru[i];
+    endfunction
+
+    // 1 - w at 2 ways, 0 at 1 way.
+    local function way_t other_way(way_t w);
+      return (WAYS == 1) ? way_t'(0) : way_t'(~w);
     endfunction
 
   endclass

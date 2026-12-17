@@ -228,9 +228,13 @@ sequenceDiagram
 
 ## Replacement
 
-> Planned (Stage 3)
+The victim is the first invalid way; if every way is valid, the LRU way. One bit per set names the way to evict next. Every hit (load or store, at the end of its accept cycle) and every fill sets it to the other way. It is set, not flipped: a second hit to the same way leaves it unchanged. A WriteBack does not touch it. Snoops do not touch it either: they are not uses by this cache's CPU.
 
-The victim is the first invalid way; if every way is valid, the LRU way. One bit per set names the least recently used way and flips on every hit and fill. Snoops do not touch LRU: they are not uses by this cache's CPU. `WAYS` is a parameter; `WAYS = 1` is direct-mapped with no LRU state. A 4-way build would use tree-PLRU (3 bits per set).
+The victim way and its dirty bit are chosen in the accept cycle, from the same combinational tag read as the hit check, so the miss path starts with no extra cycle.
+
+Without snoops, an invalid way is always the LRU way: lines become invalid only through the WriteBack of the LRU victim. First-invalid selection matters from Stage 6, when a snoop can invalidate the most recently used way.
+
+`WAYS` is a parameter, 1 or 2. At `WAYS = 1` (direct-mapped) the LRU bit is always 0 and synthesis removes it. Elaboration rejects more than 2 ways: one bit per set is exact LRU only for 2. A 4-way build would use tree-PLRU (3 bits per set).
 
 ## Coherence
 

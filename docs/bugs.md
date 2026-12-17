@@ -31,3 +31,33 @@ Bugs found by the testbench, in the order found.
 **Root cause.** The generator picked a new tag with `do t = tag_t'($urandom()); while (t == get_tag(prev));` inside an automatic function. In xsim 2025.2, a `do`-`while` whose body is a single statement without `begin`/`end` never performs the assignment, so `t` stayed X. A standalone test confirmed it: the same loop with `begin`/`end` works.
 
 **Fix.** No loop: `t = get_tag(prev) + nonzero random offset`, which is bounded and always differs. Rule for this code base: a `do`-`while` body always gets `begin`/`end`.
+
+## 3. LRU assertion compared two different cycles
+
+| | |
+| --- | --- |
+| Stage | 3 |
+| Found by | `tag_state_sva.a_lru_on_invalid` firing at `WAYS = 1`, where it cannot fail |
+| Seed | 1 (both widths) |
+| Component | Testbench (assertion), not RTL |
+
+**Symptom.** `l1.tags: set 2 has an invalid way but LRU points at valid way 0` in the directed phase at `WAYS = 1`. With one way the LRU bit is always 0, so "an invalid way exists" already means way 0 (the LRU way) is invalid: the property is a tautology there.
+
+**Root cause.** The property called a function, `any_invalid(s)`, that read the `states` array directly, next to a plain sampled reference `states[s][lru[s]]`. Arguments and plain references in a concurrent assertion are sampled before the clock edge; a function body reading module variables sees their values after it. When a WriteBack set the victim to I, the function saw the new I while the other half saw the old M, and the property failed.
+
+**Fix.** Compute the per-set flags (`dup_tag`, `any_inv`, `lru_bad`) in `always_comb` and assert on the flag signals, which are sampled like any other signal. Rule: a concurrent assertion never calls a function that reads design state except through its arguments.
+
+## 4. Loads-only requirement assumed a clean cache
+
+| | |
+| --- | --- |
+| Stage | 3 |
+| Found by | Regression: `Not reached: no WriteBack without stores` in `l1_loads_w2` |
+| Seed | 1, 2, 3 (`WAYS = 2` only) |
+| Component | Testbench (coverage requirement), not RTL |
+
+**Symptom.** With `STORE_PCT=0`, the random phase made 3 WriteBacks at `WAYS = 2`. Data and traffic checks all passed.
+
+**Root cause.** The requirement said a loads-only random phase writes nothing back, but the directed phase runs first and contains stores. At `WAYS = 1` its last accesses happen to leave every line clean. At `WAYS = 2` both lines of the first directed set fit, so A, CONFLICT and T1 are still dirty when the random phase starts, and random loads evict them. The WriteBacks were correct.
+
+**Fix.** The model counts dirty lines at the end of the directed phase (`n_dirty`), and the requirement became: random-phase WriteBacks ≤ that count.

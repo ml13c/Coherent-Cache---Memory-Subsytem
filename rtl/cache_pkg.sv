@@ -2,7 +2,7 @@
 // every cache module and the testbench. All sizes in the design come from here.
 
 `ifndef CACHE_WAYS
-  `define CACHE_WAYS 1  // Stage 3 raises the default to 2. Override: xvlog -d CACHE_WAYS=n
+  `define CACHE_WAYS 2  // 1 or 2 (LRU is 1 bit per set). Override: xvlog -d CACHE_WAYS=n
 `endif
 
 package cache_pkg;

@@ -15,6 +15,10 @@
 // fill_hs (WAIT, not a WriteBack), so nothing can change it while the WriteBack
 // is pending. No line buffer is needed.
 // mem_req_valid comes straight from the state flop, so it cannot depend on ready.
+//
+// Replacement: the victim is the first invalid way, else the set's LRU way. The
+// LRU bit is set to the other way (not flipped) on every hit, load or store, at
+// the end of the accept cycle, and on every fill. A WriteBack does not touch it.
 
 module cache_ctrl
   import cache_pkg::*;
@@ -36,11 +40,15 @@ module cache_ctrl
   output index_t                tag_rd_index,
   input  tag_t                  tag_rd_tag   [WAYS],
   input  mesi_e                 tag_rd_state [WAYS],
+  input  way_t                  tag_rd_lru,
   output logic                  tag_wr_en,
   output index_t                tag_wr_index,
   output way_t                  tag_wr_way,
   output tag_t                  tag_wr_tag,
   output mesi_e                 tag_wr_state,
+  output logic                  lru_wr_en,
+  output index_t                lru_wr_index,
+  output way_t                  lru_wr_data,
 
   // Data array
   output logic                  data_en,
@@ -99,6 +107,11 @@ module cache_ctrl
     return we ? BUS_RDX : BUS_RD;
   endfunction
 
+  // The way that was not just used: 1 - w at 2 ways, always 0 at 1 way.
+  function automatic way_t other_way(way_t w);
+    return way_t'(WAYS - 1) - w;
+  endfunction
+
   // ---------------------------------------------------------------------------
   // Lookup (cycle 0)
   // ---------------------------------------------------------------------------
@@ -122,8 +135,14 @@ module cache_ctrl
       if (way_hit[w]) hit_way = way_t'(w);
   end
 
-  // Direct-mapped: the only way. Stage 3: first invalid way, else LRU.
-  assign victim_way   = '0;
+  // First invalid way (lowest index), else LRU. Without snoops an invalid way is
+  // always the LRU way already (a_lru_on_invalid); a snoop invalidation in Stage 6
+  // can leave an invalid MRU way, and then the first-invalid rule matters.
+  always_comb begin
+    victim_way = tag_rd_lru;
+    for (int w = WAYS - 1; w >= 0; w--)
+      if (!is_valid(tag_rd_state[w])) victim_way = way_t'(w);
+  end
   assign victim_dirty = is_dirty(tag_rd_state[victim_way]);
 
   // ---------------------------------------------------------------------------
@@ -217,6 +236,21 @@ module cache_ctrl
     end else if (fill_hs) begin
       tag_wr_en    = 1'b1;
       tag_wr_state = req_we_q ? MESI_M : (mem_resp_shared ? MESI_S : MESI_E);
+    end
+  end
+
+  // LRU: the way just used becomes MRU, so the other way is next to go.
+  // A hit (IDLE) and a fill (WAIT) never happen in the same cycle.
+  always_comb begin
+    lru_wr_en    = 1'b0;
+    lru_wr_index = get_index(req_addr_q);
+    lru_wr_data  = other_way(way_q);
+    if (req_hs && hit) begin
+      lru_wr_en    = 1'b1;
+      lru_wr_index = get_index(cpu_req_addr);
+      lru_wr_data  = other_way(hit_way);
+    end else if (fill_hs) begin
+      lru_wr_en    = 1'b1;
     end
   end
 

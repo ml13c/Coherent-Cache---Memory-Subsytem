@@ -331,5 +331,46 @@ Per cache: hits, misses, writebacks, upgrades, snoops received, invalidations re
 
 `coherent_top` on a Nexys A7-100T at 100 MHz. Two synthesizable traffic generators replace the CPU agents. A BRAM memory implements the line channel with fixed latency. A switch selects true sharing (both CPUs write the same word) or false sharing (different words in the same line) or no sharing (different lines). The 7-segment display shows bus transactions and invalidations for the selected run.
 
+## Synthesis
+
+Out-of-context synthesis and implementation of `l1_cache` on `xc7a100tcsg324-1` (`syn/synth_ooc.tcl`), 100 MHz clock. Inputs arrive 1 ns after the edge and outputs are needed 1 ns before it: the CPU, memory and bus are assumed registered.
+
+| | `WAYS = 1` | `WAYS = 2` |
+| --- | --- | --- |
+| LUTs | 1,193 | 2,140 |
+| Flip-flops | 1,601 | 3,141 |
+| F7 / F8 muxes | 216 / 92 | 472 / 188 |
+| Block RAM (RAMB36) | 4 | 8 |
+| LUTRAM | 0 | 0 |
+| WNS at 10 ns | −0.135 ns | −1.152 ns |
+| Fmax (estimate) | 98.7 MHz | 89.7 MHz |
+
+The data array maps to block RAM as intended: one RAMB36 per 64-bit slice of a 256-bit way, 4 per way, with the 32 byte enables on the BRAM write-enable pins. Tags and state stay in flip-flops (`SETS × WAYS × 23` bits = 2,944 of the 3,141 at 2 ways), so the tag read is a 64:1 mux per bit built from LUT6 + MUXF7 + MUXF8.
+
+### Critical Path
+Store-hit write enable, all in the accept cycle:
+
+| Step | Cells | Ends at (ns) |
+| --- | --- | --- |
+| Tag flop clock-to-out + route | FDRE | 2.90 |
+| 64:1 tag read mux by `index` + route | LUT6, MUXF7, MUXF8, LUT6 | 6.14 |
+| 21-bit tag compare | LUT6, CARRY4 | 7.24 |
+| `hit_way` (match and valid), fanout 74 | LUT6 | 8.20 |
+| `store_hit`, fanout 104 | LUT6 | 10.32 |
+| Byte write enable for the hit way | 2 × LUT6 | 11.51 |
+| BRAM `WEBWE` setup | RAMB36E1 | required 10.36 |
+
+Logic is 2.5 ns of the 10.5 ns; routing is 76%. The tag bits are spread over thousands of flops, and `store_hit` fans out to every byte enable of both ways and to every state flop's enable. At `WAYS = 1` there is no way select and half the fanout: the worst path becomes tag compare → tag/state flop enable (a store hit rewrites the tag with the state), and it misses by 0.135 ns.
+
+The second-worst endpoints are the tag flops' clock enables: a store hit writes tag and state together, so every tag flop's enable depends on the hit. Of 7,288 endpoints, 3,498 fail at `WAYS = 2`.
+
+### Closing 100 MHz
+The board demo (Stage 9) needs 100 MHz. Options, from least to most invasive:
+1. A store hit writes only the state (the tag is unchanged), so tag flop enables depend only on fills. Removes most failing endpoints; likely enough at `WAYS = 1`, not at 2.
+2. Write the store-hit data one cycle later from a registered copy (way, index, strobe, data). The BRAM write enable then starts at a flop. A load accepted in that cycle to the same line needs the pending bytes forwarded.
+3. Register the CPU request before the tag lookup: a 2-cycle hit.
+
+Option 1 is part of the Stage 6 tag-array change (snoops write state only). The rest is decided with the full-system numbers in Stage 8.
+
 ## Reset
 Synchronous, active-high `rst`. Every line state goes to I, every LRU bit to 0, and the controller and bus to idle. The data array is not reset: block RAM cannot be, and an I line is never read.

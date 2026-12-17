@@ -24,8 +24,8 @@ flowchart LR
 | 1 | Direct-mapped read path, reference model | Done |
 | 2 | Write-back, write-allocate, byte strobes, dirty eviction | Done |
 | 3 | 2-way set associative, LRU | Done |
-| 4 | UVM environment, coverage, mutation testing | Done, in review |
-| 5 | Synthesis of `l1_cache` | – |
+| 4 | UVM environment, coverage, mutation testing | Done |
+| 5 | Synthesis of `l1_cache` | Done |
 | 6 | Two caches, atomic snooping bus, MSI | – |
 | 7 | E state, race handling, coherence stress | – |
 | 8 | Performance counters, false-sharing demo | – |
@@ -48,6 +48,16 @@ Same stimulus at both widths (`sim/compare_ways.sh`, `l1` config, 3,000 random r
 | Eviction (conflict + capacity) misses | 1,614–1,790 | 1,275–1,423 (−19 to −22%) |
 | Memory reads | 1,693–1,869 | 1,408–1,556 (−15 to −18%) |
 
+Synthesis of `l1_cache`, out of context, Artix-7 `xc7a100tcsg324-1`, 100 MHz target ([details](docs/architecture.md#synthesis)):
+
+| | 1 way | 2 ways |
+| --- | --- | --- |
+| LUTs / flip-flops | 1,193 / 1,601 | 2,140 / 3,141 |
+| Block RAM (RAMB36) | 4 | 8 |
+| Fmax (estimate) | 98.7 MHz | 89.7 MHz |
+
+Critical path: tag flops → 64:1 tag mux → tag compare → hit way → store-hit byte write enable on the data BRAM. 76% of it is routing.
+
 ## How to Run
 
 Requires Vivado 2025.2 (xsim) and bash (Git Bash on Windows). The scripts find Vivado through `VIVADO_BIN`, then `PATH`, then the default Windows install.
@@ -59,9 +69,10 @@ sim/run.sh -t tb_top -p UVM_TESTNAME=l1_test -d CACHE_WAYS=1         # L1, direc
 sim/run.sh -t tb_mem_model -s 7 -p MAX_LAT=20    # memory model test
 sim/mutate.sh                                    # mutation testing (sim/mutants.list)
 sim/compare_ways.sh l1                           # 1-way vs 2-way misses, after a regression
+vivado -mode batch -source syn/synth_ooc.tcl -tclargs l1_cache 10.0 2   # synthesis: top, period (ns), ways
 ```
 
-Logs are written to `sim/out/<build>/seed_<n>.log`.
+Logs are written to `sim/out/<build>/seed_<n>.log`, synthesis reports to `syn/out/<top>_w<ways>/`.
 
 ## Docs
 

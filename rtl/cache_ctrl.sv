@@ -66,11 +66,13 @@ module cache_ctrl
   input  mesi_e                 tag_rd_state [WAYS],
   input  way_t                  tag_rd_lru,
   output logic                  tag_wr_en,
-  output logic                  tag_wr_tag_en,
   output index_t                tag_wr_index,
   output way_t                  tag_wr_way,
-  output tag_t                  tag_wr_tag,
   output mesi_e                 tag_wr_state,
+  output logic                  tag_wr_tag_en,
+  output index_t                tag_wr_tag_index,
+  output way_t                  tag_wr_tag_way,
+  output tag_t                  tag_wr_tag,
   output logic                  lru_wr_en,
   output index_t                lru_wr_index,
   output way_t                  lru_wr_data,
@@ -284,8 +286,9 @@ module cache_ctrl
   // Arrays
   //   data port A: lookup read and store-hit write in IDLE; fill or upgrade write in WAIT
   //   data port B: snoop read
-  //   tags: snoop -> S/I, store hit -> M, WriteBack done -> victim I,
-  //         fill -> new tag in E/S (load) or M (store), upgrade -> M
+  //   state: snoop -> S/I, store hit -> M, WriteBack done -> victim I,
+  //          fill -> E/S (load) or M (store), upgrade -> M
+  //   tag:   fill only
   // ---------------------------------------------------------------------------
   assign data_en    = req_hs || fill_hs || upgr_done;  // never in ARB/REQ: the WriteBack line stays
   assign data_addr  = (state_q == IDLE) ? get_index(cpu_req_addr) : get_index(req_addr_q);
@@ -304,24 +307,30 @@ module cache_ctrl
   assign data_b_en   = snoop_valid;
   assign data_b_addr = line_index(snoop_addr);
 
-  // One write port. A snoop excludes the CPU events (no accept during a snoop, no
-  // own transaction while another cache owns the bus), and only one of the
-  // response events can happen per cycle.
+  // Tag port: only a fill writes a tag, and everything it uses is registered,
+  // so the tag flops' enables never wait for the tag compare.
+  assign tag_wr_tag_en    = fill_hs;
+  assign tag_wr_tag_index = get_index(req_addr_q);
+  assign tag_wr_tag_way   = way_q;
+  assign tag_wr_tag       = get_tag(req_addr_q);
+
+  // State port. Its set is always the lookup set: a snoop's, a store hit's (the
+  // CPU request in IDLE) or the held request's (WAIT), so the index never waits
+  // for the compare either. A snoop excludes the CPU events (no accept during a
+  // snoop, no own transaction while another cache owns the bus), and only one of
+  // the response events can happen per cycle.
+  assign tag_wr_index = lk_index;
+
   always_comb begin
     tag_wr_en     = 1'b0;
-    tag_wr_tag_en = 1'b0;
-    tag_wr_index  = get_index(req_addr_q);
     tag_wr_way    = way_q;
-    tag_wr_tag    = get_tag(req_addr_q);
     tag_wr_state  = MESI_I;
     if (snoop_valid) begin
       tag_wr_en    = hit;
-      tag_wr_index = lk_index;
       tag_wr_way   = hit_way;
       tag_wr_state = (snoop_cmd == BUS_RD) ? MESI_S : MESI_I;
     end else if (store_hit) begin
       tag_wr_en    = 1'b1;
-      tag_wr_index = get_index(cpu_req_addr);
       tag_wr_way   = hit_way;
       tag_wr_state = MESI_M;
     end else if (wb_done) begin
@@ -329,7 +338,6 @@ module cache_ctrl
       tag_wr_state = MESI_I;
     end else if (fill_hs) begin
       tag_wr_en     = 1'b1;
-      tag_wr_tag_en = 1'b1;
       tag_wr_state  = req_we_q ? MESI_M : (mem_resp_shared ? MESI_S : MESI_E);
     end else if (upgr_done) begin
       tag_wr_en    = 1'b1;
@@ -339,13 +347,14 @@ module cache_ctrl
 
   // LRU: the way just used becomes MRU, so the other way is next to go.
   // A hit (IDLE) and a fill or upgrade (WAIT) never happen in the same cycle.
+  // The set is the lookup set, as for the state port.
+  assign lru_wr_index = lk_index;
+
   always_comb begin
     lru_wr_en    = 1'b0;
-    lru_wr_index = get_index(req_addr_q);
     lru_wr_data  = other_way(way_q);
     if (req_hs && cpu_hit) begin
       lru_wr_en    = 1'b1;
-      lru_wr_index = get_index(cpu_req_addr);
       lru_wr_data  = other_way(hit_way);
     end else if (fill_hs || upgr_done) begin
       lru_wr_en    = 1'b1;

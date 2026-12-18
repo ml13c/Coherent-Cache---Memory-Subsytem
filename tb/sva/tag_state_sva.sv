@@ -1,7 +1,7 @@
 // tag_state_sva: line-state and LRU rules, bound into tag_array.
-// Write-port checks: old_tag/old_state are the entry being overwritten. Every
-// state change goes through this port (reset only clears to I), so checking
-// writes covers every transition.
+// Write-port checks: old_tag/old_state are the entry the tag port overwrites.
+// Every state change goes through the state port (reset only clears to I), so
+// checking writes covers every transition.
 // Whole-array checks: tags/states/lru are the storage itself, checked every cycle
 // in every set.
 // SINGLE = 1 (one cache, no snoops) adds two rules that only hold without a peer.
@@ -15,11 +15,13 @@ module tag_state_sva
   input logic   clk,
   input logic   rst,
   input logic   wr_en,
-  input logic   wr_tag_en,
   input index_t wr_index,
   input way_t   wr_way,
-  input tag_t   wr_tag,
   input mesi_e  wr_state,
+  input logic   wr_tag_en,
+  input index_t wr_tag_index,
+  input way_t   wr_tag_way,
+  input tag_t   wr_tag,
   input tag_t   old_tag,
   input mesi_e  old_state,
   input tag_t   tags   [SETS][WAYS],
@@ -31,9 +33,16 @@ module tag_state_sva
   // M -> S/I) but is never replaced by another line: only a fill writes a tag, and
   // a fill must never land on an M line (its WriteBack sets it to I first).
   a_no_dirty_overwrite: assert property (@(posedge clk) disable iff (rst)
-    wr_en && wr_tag_en |-> old_state != MESI_M)
+    wr_tag_en |-> old_state != MESI_M)
     else $error("%s: [a_no_dirty_overwrite] set %0d way %0d: M line tag 0x%0h overwritten by tag 0x%0h without WriteBack",
-                NAME, wr_index, wr_way, old_tag, wr_tag);
+                NAME, wr_tag_index, wr_tag_way, old_tag, wr_tag);
+
+  // A new tag always comes with the state of the new line, at the same set and way
+  // (the two ports exist only for timing).
+  a_tag_with_state: assert property (@(posedge clk) disable iff (rst)
+    wr_tag_en |-> wr_en && wr_index == wr_tag_index && wr_way == wr_tag_way)
+    else $error("%s: [a_tag_with_state] tag write to set %0d way %0d without a state write there (state port: en %0b set %0d way %0d)",
+                NAME, wr_tag_index, wr_tag_way, wr_en, wr_index, wr_way);
 
   // One cache: memory ties resp_shared to 0, so no line can be S.
   if (SINGLE) begin : g_single_s

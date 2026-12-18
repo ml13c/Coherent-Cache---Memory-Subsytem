@@ -58,8 +58,8 @@ module tb_top;
   );
 
   bind tag_array tag_state_sva #(.NAME("l1.tags"), .SINGLE(1)) u_state_sva (
-    .clk, .rst, .wr_en, .wr_tag_en, .wr_index, .wr_way, .wr_tag, .wr_state,
-    .old_tag(tags[wr_index][wr_way]), .old_state(states[wr_index][wr_way]),
+    .clk, .rst, .wr_en, .wr_index, .wr_way, .wr_state, .wr_tag_en, .wr_tag_index, .wr_tag_way, .wr_tag,
+    .old_tag(tags[wr_tag_index][wr_tag_way]), .old_state(states[wr_tag_index][wr_tag_way]),
     .tags, .states, .lru
   );
 

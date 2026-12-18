@@ -47,11 +47,13 @@ module l1_cache
   tag_t                  tag_rd_tag   [WAYS];
   mesi_e                 tag_rd_state [WAYS];
   logic                  tag_wr_en;
-  logic                  tag_wr_tag_en;
   index_t                tag_wr_index;
   way_t                  tag_wr_way;
-  tag_t                  tag_wr_tag;
   mesi_e                 tag_wr_state;
+  logic                  tag_wr_tag_en;
+  index_t                tag_wr_tag_index;
+  way_t                  tag_wr_tag_way;
+  tag_t                  tag_wr_tag;
   way_t                  tag_rd_lru;
   logic                  lru_wr_en;
   index_t                lru_wr_index;
@@ -69,9 +71,10 @@ module l1_cache
   tag_array u_tags (
     .clk, .rst,
     .rd_index (tag_rd_index), .rd_tag  (tag_rd_tag), .rd_state(tag_rd_state),
-    .wr_en    (tag_wr_en),    .wr_tag_en(tag_wr_tag_en),
-    .wr_index (tag_wr_index), .wr_way  (tag_wr_way),
-    .wr_tag   (tag_wr_tag),   .wr_state(tag_wr_state),
+    .wr_en    (tag_wr_en),     .wr_index    (tag_wr_index),     .wr_way    (tag_wr_way),
+    .wr_state (tag_wr_state),
+    .wr_tag_en(tag_wr_tag_en), .wr_tag_index(tag_wr_tag_index), .wr_tag_way(tag_wr_tag_way),
+    .wr_tag   (tag_wr_tag),
     .rd_lru   (tag_rd_lru),
     .lru_wr_en(lru_wr_en),    .lru_wr_index(lru_wr_index), .lru_wr_data(lru_wr_data)
   );

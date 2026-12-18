@@ -232,8 +232,6 @@ Without snoops, an invalid way is always the LRU way: lines become invalid only 
 
 ## Coherence
 
-> E state: Planned (Stage 7). Stage 6 builds MSI: the bus reports `shared = 1` on every BusRd, so a load always fills in S and a store to a line nobody else holds still needs BusUpgr. Stage 7 drives `shared` from the peer's snoop hit.
-
 ### MESI States
 
 | State | Valid | Dirty | Other cache may hold it | Store without bus |
@@ -287,7 +285,7 @@ The bus serves one transaction at a time, from grant to response. A cache never 
 | `B_SNOOP` | Snoop the peer (BusRd, BusRdX, BusUpgr; a WriteBack skips this) |
 | `B_SNP_RESP` | Peer answers: hit, dirty, line. Decide the memory command |
 | `B_MEM_REQ` / `B_MEM_WAIT` | Memory read (BusRd/BusRdX, peer not M), WriteBack of the peer's line (BusRd, peer M), or the owner's WriteBack |
-| `B_RESP` | Respond to the owner: the peer's line if it was M, else memory's. The grant ends with this handshake |
+| `B_RESP` | Respond to the owner: the peer's line if it was M, else memory's, and `shared` = the peer hit. The grant ends with this handshake |
 
 BusRdX with a Modified peer and BusUpgr never reach memory.
 
@@ -317,6 +315,9 @@ sequenceDiagram
     C0->>CPU: load data
 ```
 
+### E State
+`shared` on the bus response is the peer's snoop hit. A load fill that nobody else holds installs E, so a later store to it hits silently (E → M, no bus transaction). Stores fill M and ignore `shared`. Without E, every private line written after a read costs a BusUpgr.
+
 ### Races
 Both races are handled by one rule: **the controller chooses its bus command when the grant arrives, from the state at that moment, not when it raised `bus_req`.**
 
@@ -324,6 +325,8 @@ Both races are handled by one rule: **the controller chooses its bus command whe
 | --- | --- | --- | --- | --- |
 | Upgrade loses the bus | Peer's `BusRdX` or `BusUpgr` invalidates our S line | Line is I | `BusRdX` instead of `BusUpgr` | The cache writes into a stale line and claims M: the peer's store is lost |
 | Snoop during dirty eviction | Peer's `BusRd` (victim M → S) or `BusRdX` (victim → I) | Victim not M | Skip WriteBack, issue the fill | The cache writes back a line it no longer owns |
+
+Both races need the snoop to land between accept and grant. The directed tests force them: the winner issues at cycle k, the loser at k + 1, so the loser has made its accept-time decision before the winner's snoop arrives (a cache is accepted at the latest at k + 1, and the winner's snoop is at k + 4).
 
 ### Invariants
 - **SWMR:** if one cache holds a line in M or E, the other holds it in I.

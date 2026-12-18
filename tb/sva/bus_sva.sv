@@ -28,6 +28,36 @@ module bus_sva
     mem_req_valid |-> mem_req_cmd != BUS_UPGR)
     else $error("%s: [a_no_upgr_mem] BusUpgr sent to memory", NAME);
 
+  // Round robin: if both caches were asking when a grant was decided, it goes to
+  // the cache that did not get the previous one. The bus is idle for a cycle
+  // between transactions, so a new grant is bus_gnt rising from all-zero.
+  logic [N_CACHES-1:0] gnt_q, req_q;
+  logic                seen_q;    // a grant since reset
+  cache_id_t           last_q;    // cache granted last
+  logic                new_gnt, rr_bad;
+  cache_id_t           gnt_id;
+
+  always_comb begin
+    gnt_id = '0;
+    for (int i = 0; i < N_CACHES; i++)
+      if (bus_gnt[i]) gnt_id = cache_id_t'(i);
+  end
+
+  assign new_gnt = (bus_gnt != '0) && (gnt_q == '0);
+  assign rr_bad  = new_gnt && seen_q && (req_q == '1) && bus_gnt[last_q];
+
+  always_ff @(posedge clk) begin
+    gnt_q <= bus_gnt;
+    req_q <= bus_req;
+    if (rst)          seen_q <= 1'b0;
+    else if (new_gnt) seen_q <= 1'b1;
+    if (new_gnt) last_q <= gnt_id;
+  end
+
+  a_round_robin: assert property (@(posedge clk) disable iff (rst)
+    !rr_bad)
+    else $error("%s: [a_round_robin] both caches requested, cache %0d granted twice in a row", NAME, last_q);
+
   for (genvar i = 0; i < N_CACHES; i++) begin : g_cache
     // A cache drives its line channel only while granted.
     a_req_granted: assert property (@(posedge clk) disable iff (rst)

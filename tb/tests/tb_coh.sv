@@ -1,6 +1,6 @@
 // tb_coh: UVM top for coherent_top (two caches, snoop bus). Clock, reset, one
 // cpu_if per cache, the memory line_if, the DUT and the assertion/probe binds.
-// The test is chosen with +UVM_TESTNAME (coh_dir_test).
+// The test is chosen with +UVM_TESTNAME (coh_test).
 // The only hierarchical references into the RTL are the probe interface handles
 // passed to the configuration database and the SWMR bind's storage connections.
 
@@ -105,8 +105,14 @@ module tb_coh;
     .tags1(g_cache[1].u_l1.u_tags.tags), .states1(g_cache[1].u_l1.u_tags.states)
   );
 
-  // Probes: way per CPU response, line states per cache, completed bus transactions
+  // Probes: way per CPU response, coherence events per cache, line states per cache,
+  // completed bus transactions
   bind cache_ctrl probe_if     u_probe  (.clk, .way_q);
+  bind cache_ctrl coh_probe_if u_cprobe (
+    .clk, .rst, .req_hs, .cpu_req_we, .hit, .cpu_hit, .hit_state, .snoop_valid, .snoop_cmd,
+    .gnt_hs, .upgrade, .victim_dirty, .victim_way, .way_q, .tag_rd_state,
+    .fill_hs, .upgr_done, .wb_done, .tag_wr_state
+  );
   bind tag_array  tag_probe_if u_tprobe (.tags, .states);
   bind snoop_bus  bus_probe_if u_bprobe (
     .clk, .done(c_resp_valid[owner_q] && c_resp_ready[owner_q]),
@@ -124,6 +130,10 @@ module tb_coh;
                                                dut.g_cache[0].u_l1.u_tags.u_tprobe);
     uvm_config_db #(virtual tag_probe_if)::set(null, "uvm_test_top", "tag_vif1",
                                                dut.g_cache[1].u_l1.u_tags.u_tprobe);
+    uvm_config_db #(virtual coh_probe_if)::set(null, "uvm_test_top.env.scov", "coh_probe_vif0",
+                                               dut.g_cache[0].u_l1.u_ctrl.u_cprobe);
+    uvm_config_db #(virtual coh_probe_if)::set(null, "uvm_test_top.env.scov", "coh_probe_vif1",
+                                               dut.g_cache[1].u_l1.u_ctrl.u_cprobe);
     uvm_config_db #(virtual bus_probe_if)::set(null, "uvm_test_top.env.*", "bus_vif", dut.u_bus.u_bprobe);
     uvm_config_db #(virtual line_if)::set(null, "uvm_test_top.*", "line_vif", lif);
     run_test();

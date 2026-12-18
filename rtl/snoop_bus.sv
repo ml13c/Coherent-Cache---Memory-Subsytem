@@ -18,7 +18,8 @@
 //
 // Data source for the owner's response: the peer's line if it was M, else memory.
 // A BusRd from an M peer updates memory, so both copies end clean in S.
-// MSI (Stage 6): every BusRd fill is told shared = 1, so loads fill in S.
+// shared on the response: the peer held the line. A load fills E when nobody
+// else holds it, S otherwise. (Stores fill M and ignore it.)
 
 module snoop_bus
   import cache_pkg::*;
@@ -83,7 +84,7 @@ module snoop_bus
   line_addr_t addr_q;
   bus_cmd_e   mem_cmd_q;   // command sent to memory
   line_t      data_q;      // WriteBack data, peer's line or memory's line
-  logic       snp_hit_q;   // peer held the line (kept for the bus monitor)
+  logic       snp_hit_q;   // peer held the line: shared on the response
   logic       snp_dirty_q; // peer held it in M and supplied it
 
   cache_id_t  peer;
@@ -177,7 +178,7 @@ module snoop_bus
   end
 
   assign c_resp_rdata  = data_q;
-  assign c_resp_shared = (cmd_q == BUS_RD);  // MSI: a load always fills in S
+  assign c_resp_shared = snp_hit_q;
   assign snoop_cmd     = cmd_q;
   assign snoop_addr    = addr_q;
 

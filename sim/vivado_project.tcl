@@ -5,7 +5,7 @@
 #
 # Usage (Vivado closed):
 #   vivado -mode batch -source sim/vivado_project.tcl -tclargs <project.xpr> [sim_top]
-#   sim_top: tb_coh (default, two caches, coh_dir_test) or tb_top (one cache, l1_test)
+#   sim_top: tb_coh (default, two caches, coh_test) or tb_top (one cache, l1_test)
 # Rerun it whenever sim/files.f changes. Files on disk are never deleted.
 
 if {[llength $argv] < 1} {
@@ -14,7 +14,7 @@ if {[llength $argv] < 1} {
 set repo    [file normalize [file join [file dirname [info script]] ..]]
 set xpr     [file normalize [lindex $argv 0]]
 set sim_top [expr {[llength $argv] > 1 ? [lindex $argv 1] : "tb_coh"}]
-set test    [expr {$sim_top eq "tb_coh" ? "coh_dir_test" : "l1_test"}]
+set test    [expr {$sim_top eq "tb_coh" ? "coh_test" : "l1_test"}]
 
 open_project $xpr
 

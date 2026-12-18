@@ -16,6 +16,7 @@ tb/env/cpu_if.sv
 tb/env/probe_if.sv
 tb/env/tag_probe_if.sv
 tb/env/bus_probe_if.sv
+tb/env/coh_probe_if.sv
 tb/sva/handshake_sva.sv
 tb/sva/line_channel_sva.sv
 tb/sva/cpu_port_sva.sv

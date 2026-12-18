@@ -4,8 +4,11 @@
 //                           WriteBack data check on the memory channel; keeps
 //                           logs of bus and memory traffic for directed tests
 //   coh_coverage            bus transactions: command x peer outcome, cache x command
+//   coh_state_cov           per-cache MESI events from coh_probe_if: CPU transitions
+//                           (checked legal), snoop command x state, evictions, races;
+//                           keeps a race log for directed tests
 //   coh_env                 one cpu_agent per cache, memory monitor, bus monitor,
-//                           scoreboard, coverage and the memory model
+//                           scoreboard, both coverage components and the memory model
 //
 // Global data check. Every access has a commit cycle: a hit commits in its accept
 // cycle, a miss or upgrade in the cycle its fill or upgrade writes the line. Both
@@ -210,6 +213,145 @@ package coh_env_pkg;
     endfunction
   endclass
 
+  // CPU transitions, named. Loads hit in S/E/M and keep the state; a load miss
+  // fills E or S. Stores end in M: from I (BusRdX), S (BusUpgr), E (silent), M.
+  typedef enum {LD_I_E, LD_I_S, LD_S, LD_E, LD_M, ST_I_M, ST_S_M, ST_E_M, ST_M} cpu_tr_e;
+  typedef enum {RACE_UPGR, RACE_WB_TO_S, RACE_WB_TO_I} race_e;
+
+  typedef struct {
+    cache_id_t c;
+    race_e     kind;
+  } race_ev_t;
+
+  class coh_state_cov extends uvm_component;
+    `uvm_component_utils(coh_state_cov)
+
+    virtual coh_probe_if vif[N_CACHES];
+
+    race_ev_t    race_log[$];        // since the last clear_logs(), for directed tests
+    int unsigned n_race[race_e];
+    int unsigned n_cpu_ev, n_snp_ev, n_evict_ev;
+
+    covergroup cg_cpu with function sample(cache_id_t c, cpu_tr_e tr);
+      cp_cache: coverpoint c;
+      cp_tr:    coverpoint tr;
+      x_cache_tr: cross cp_cache, cp_tr;
+    endgroup
+
+    // A BusUpgr requester holds S, so the snooped line cannot be E or M.
+    covergroup cg_snoop with function sample(cache_id_t c, bus_cmd_e cmd, mesi_e st);
+      cp_cache: coverpoint c;
+      cp_cmd:   coverpoint cmd { bins rd = {BUS_RD}; bins rdx = {BUS_RDX}; bins upgr = {BUS_UPGR}; }
+      cp_state: coverpoint st;
+      x_cache_cmd_state: cross cp_cache, cp_cmd, cp_state {
+        ignore_bins upgr_owner = binsof(cp_cmd.upgr) && binsof(cp_state) intersect {MESI_E, MESI_M};
+      }
+    endgroup
+
+    covergroup cg_evict with function sample(cache_id_t c, mesi_e st);
+      cp_cache: coverpoint c;
+      cp_state: coverpoint st { bins s = {MESI_S}; bins e = {MESI_E}; bins m = {MESI_M}; }
+      x_cache_state: cross cp_cache, cp_state;
+    endgroup
+
+    covergroup cg_race with function sample(cache_id_t c, race_e kind);
+      cp_cache: coverpoint c;
+      cp_kind:  coverpoint kind;
+      x_cache_kind: cross cp_cache, cp_kind;
+    endgroup
+
+    function new(string name, uvm_component parent);
+      super.new(name, parent);
+      cg_cpu   = new();
+      cg_snoop = new();
+      cg_evict = new();
+      cg_race  = new();
+    endfunction
+
+    function void build_phase(uvm_phase phase);
+      foreach (vif[i])
+        if (!uvm_config_db #(virtual coh_probe_if)::get(this, "", $sformatf("coh_probe_vif%0d", i), vif[i]))
+          `uvm_fatal("NOVIF", $sformatf("coh_probe_vif%0d not set", i))
+    endfunction
+
+    // One process per cache: each waits on its own interface's clocking block.
+    task run_phase(uvm_phase phase);
+      for (int i = 0; i < N_CACHES; i++)
+        fork
+          automatic int c = i;
+          watch(cache_id_t'(c));
+        join_none
+    endtask
+
+    local task watch(cache_id_t c);
+      virtual coh_probe_if v = vif[c];
+      forever begin
+        @(v.mon_cb);
+        if (v.mon_cb.cpu_ev === 1'b1) on_cpu(c, v.mon_cb.cpu_we, v.mon_cb.cpu_from, v.mon_cb.cpu_to);
+        if (v.mon_cb.snp_ev === 1'b1) begin
+          n_snp_ev++;
+          cg_snoop.sample(c, v.mon_cb.snp_cmd, v.mon_cb.snp_state);
+        end
+        if (v.mon_cb.evict_ev === 1'b1) begin
+          n_evict_ev++;
+          cg_evict.sample(c, v.mon_cb.evict_state);
+        end
+        if (v.mon_cb.race_upgr === 1'b1) on_race(c, RACE_UPGR);
+        if (v.mon_cb.race_wb === 1'b1)
+          on_race(c, v.mon_cb.race_wb_state == MESI_S ? RACE_WB_TO_S : RACE_WB_TO_I);
+      end
+    endtask
+
+    local function void on_cpu(cache_id_t c, logic we, mesi_e from, mesi_e to);
+      cpu_tr_e tr;
+      bit      ok = 1'b1;
+      n_cpu_ev++;
+      if (!we)
+        unique case ({from, to})
+          {MESI_I, MESI_E}: tr = LD_I_E;
+          {MESI_I, MESI_S}: tr = LD_I_S;
+          {MESI_S, MESI_S}: tr = LD_S;
+          {MESI_E, MESI_E}: tr = LD_E;
+          {MESI_M, MESI_M}: tr = LD_M;
+          default:          ok = 1'b0;
+        endcase
+      else if (to != MESI_M) ok = 1'b0;
+      else
+        unique case (from)
+          MESI_I: tr = ST_I_M;
+          MESI_S: tr = ST_S_M;
+          MESI_E: tr = ST_E_M;
+          MESI_M: tr = ST_M;
+        endcase
+      if (!ok)
+        `uvm_error("TRANS", $sformatf("cache %0d: illegal %s transition %s -> %s",
+                                      c, we ? "store" : "load", from.name(), to.name()))
+      else cg_cpu.sample(c, tr);
+    endfunction
+
+    local function void on_race(cache_id_t c, race_e kind);
+      race_log.push_back('{c, kind});
+      n_race[kind]++;
+      cg_race.sample(c, kind);
+    endfunction
+
+    function void clear_logs();
+      race_log.delete();
+    endfunction
+
+    function void report_phase(uvm_phase phase);
+      $display("STATS coverage: cpu transitions=%.1f%% snoops=%.1f%% evictions=%.1f%% races=%.1f%%",
+               cg_cpu.x_cache_tr.get_coverage(), cg_snoop.x_cache_cmd_state.get_coverage(),
+               cg_evict.x_cache_state.get_coverage(), cg_race.x_cache_kind.get_coverage());
+      $display("STATS events: cpu=%0d snoop=%0d evict=%0d, races: upgrade lost=%0d, WB skipped to S=%0d, to I=%0d",
+               n_cpu_ev, n_snp_ev, n_evict_ev, cnt(RACE_UPGR), cnt(RACE_WB_TO_S), cnt(RACE_WB_TO_I));
+    endfunction
+
+    local function int unsigned cnt(race_e k);
+      return n_race.exists(k) ? n_race[k] : 0;
+    endfunction
+  endclass
+
   class coh_env extends uvm_env;
     `uvm_component_utils(coh_env)
 
@@ -219,6 +361,7 @@ package coh_env_pkg;
     bus_monitor    bus_mon;
     coh_scoreboard sb;
     coh_coverage   cov;
+    coh_state_cov  scov;
     mem_model      mem;
 
     function new(string name, uvm_component parent);
@@ -236,6 +379,7 @@ package coh_env_pkg;
       bus_mon = bus_monitor::type_id::create("bus_mon", this);
       sb      = coh_scoreboard::type_id::create("sb", this);
       cov     = coh_coverage::type_id::create("cov", this);
+      scov    = coh_state_cov::type_id::create("scov", this);
       mem     = new(lvif);
       mem.min_lat       = cfg.min_lat;
       mem.max_lat       = cfg.max_lat;

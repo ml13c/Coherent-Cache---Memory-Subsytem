@@ -1,13 +1,22 @@
-// coh_test_pkg: tests for coherent_top.
-//   coh_base_test  builds the environment, runs run_seqs(), waits for both CPUs,
-//                  prints statistics and TEST PASSED / TEST FAILED.
-//   coh_dir_test   directed coherence scenarios. Each step is one access on one
+// coh_test_pkg: sequences and tests for coherent_top.
+//   coh_addr_pool    addresses shared by both CPUs' random sequences
+//   coh_rand_seq     random accesses for one CPU from the pool
+//   coh_stress_vseq  virtual sequence: one coh_rand_seq per CPU, running at once
+//   coh_base_test    builds the environment, runs run_seqs(), waits for both CPUs,
+//                    prints statistics and TEST PASSED / TEST FAILED.
+//   coh_test         directed scenarios, then N_REQ random requests per CPU
+//                    (N_REQ=0: directed only).
+//
+// Directed scenarios. Each step is one access on one
 //                  CPU, run alone (the previous one has finished). After each step
 //                  the test compares, exactly and in order: the bus transactions
 //                  (owner, command, line, peer hit/dirty), the memory commands, and
-//                  the state of the named lines in both caches. Every load is also
-//                  checked by the scoreboard's global data model.
-// Plusargs: +UVM_TESTNAME= +MIN_LAT= +MAX_LAT= +REQ_READY_PCT=
+//                  the state of the named lines in both caches, and the races seen
+//                  by coh_probe_if. Every load is also checked by the scoreboard's
+//                  global data model. Race steps run two accesses, the second on
+//                  the other CPU one cycle later, so it is accepted (and has made
+//                  its decision) before the first one's snoop reaches it.
+// Plusargs: +UVM_TESTNAME= +N_REQ= +STORE_PCT= +MIN_LAT= +MAX_LAT= +REQ_READY_PCT=
 
 `include "uvm_macros.svh"
 
@@ -35,6 +44,108 @@ package coh_test_pkg;
 
     task body();
       send(addr, we, wdata, strb, 1'b1);
+    endtask
+  endclass
+
+  // Addresses for the random phase, drawn once and shared by both CPUs.
+  class coh_addr_pool extends uvm_object;
+    `uvm_object_utils(coh_addr_pool)
+
+    localparam int unsigned N_HOT  = 4;         // true sharing: both CPUs, any word
+    localparam int unsigned N_CONF = WAYS + 2;  // one set, more lines than ways
+    localparam int unsigned N_PRIV = 8;         // per CPU, never touched by the peer
+
+    line_addr_t hot[N_HOT];
+    line_addr_t fs_line;                        // false sharing: CPU c uses words 4c..4c+3
+    line_addr_t conf[N_CONF];
+    line_addr_t priv[N_CACHES][N_PRIV];
+
+    function new(string name = "coh_addr_pool");
+      super.new(name);
+    endfunction
+
+    // Distinct lines: tags from one random base, a different tag for each use.
+    function void draw();
+      tag_t   t = tag_t'($urandom());
+      index_t cset = index_t'($urandom());
+      int unsigned k = 0;
+      foreach (hot[i])  hot[i]  = make_line_addr(t + tag_t'(k++), index_t'($urandom()));
+      fs_line = make_line_addr(t + tag_t'(k++), index_t'($urandom()));
+      foreach (conf[i]) conf[i] = make_line_addr(t + tag_t'(k++), cset);
+      foreach (priv[c, i]) priv[c][i] = make_line_addr(t + tag_t'(k++), index_t'($urandom()));
+    endfunction
+  endclass
+
+  // Random accesses for CPU c. Modes: hot shared lines (35%), the false-sharing
+  // line (15%), the conflict set (20%: evictions, dirty victims, races), private
+  // lines (15%), uniform (15%). Strobes, data and back-to-back issue are random.
+  class coh_rand_seq extends l1_base_seq;
+    `uvm_object_utils(coh_rand_seq)
+
+    coh_addr_pool pool;
+    cache_id_t    c;
+    int unsigned  n_req     = 3000;
+    int unsigned  store_pct = 40;
+
+    function new(string name = "coh_rand_seq");
+      super.new(name);
+    endfunction
+
+    local function addr_t word_addr(line_addr_t la, int unsigned w);
+      return {la, word_off_t'(w), {BYTE_OFF_W{1'b0}}};
+    endfunction
+
+    local function addr_t next_addr();
+      int unsigned mode = $urandom_range(99);
+      if (mode < 35) return word_addr(pool.hot[$urandom_range(pool.N_HOT - 1)], $urandom());
+      if (mode < 50) return word_addr(pool.fs_line, 4 * c + $urandom_range(3));
+      if (mode < 70) return word_addr(pool.conf[$urandom_range(pool.N_CONF - 1)], $urandom());
+      if (mode < 85) return word_addr(pool.priv[c][$urandom_range(pool.N_PRIV - 1)], $urandom());
+      return {$urandom() >> BYTE_OFF_W, {BYTE_OFF_W{1'b0}}};
+    endfunction
+
+    task body();
+      for (int unsigned n = 0; n < n_req; n++) begin
+        cpu_item t = cpu_item::type_id::create("t");
+        addr_t   a = next_addr();
+        logic    w = ($urandom_range(99) < store_pct);
+        start_item(t);
+        if (!t.randomize() with { addr == local::a; we == local::w; })
+          `uvm_fatal("RAND", "cpu_item randomize failed")
+        finish_item(t);
+      end
+    endtask
+  endclass
+
+  // Both CPUs at once, on one shared address pool.
+  class coh_stress_vseq extends uvm_sequence;
+    `uvm_object_utils(coh_stress_vseq)
+
+    cpu_sequencer sqr[N_CACHES];
+    int unsigned n_req     = 3000;
+    int unsigned store_pct = 40;
+
+    function new(string name = "coh_stress_vseq");
+      super.new(name);
+    endfunction
+
+    task body();
+      coh_addr_pool pool = coh_addr_pool::type_id::create("pool");
+      coh_rand_seq  seq[N_CACHES];
+      pool.draw();
+      foreach (seq[i]) begin
+        seq[i] = coh_rand_seq::type_id::create($sformatf("rand%0d", i));
+        seq[i].pool      = pool;
+        seq[i].c         = cache_id_t'(i);
+        seq[i].n_req     = n_req;
+        seq[i].store_pct = store_pct;
+      end
+      for (int i = 0; i < N_CACHES; i++)
+        fork
+          automatic int k = i;
+          seq[k].start(sqr[k]);
+        join_none
+      wait fork;
     endtask
   endclass
 
@@ -86,8 +197,8 @@ package coh_test_pkg;
     endfunction
   endclass
 
-  class coh_dir_test extends coh_base_test;
-    `uvm_component_utils(coh_dir_test)
+  class coh_test extends coh_base_test;
+    `uvm_component_utils(coh_test)
 
     typedef struct {
       cache_id_t  src;
@@ -110,6 +221,7 @@ package coh_test_pkg;
     local exp_bus_t   exp_bus[$];
     local exp_mem_t   exp_mem[$];
     local exp_state_t exp_state[$];
+    local race_ev_t   exp_race[$];
     local string      scen;
     local int unsigned n_step, n_scen, n_steps_total;
 
@@ -131,19 +243,53 @@ package coh_test_pkg;
       n_scen++;
     endfunction
 
-    // One access on CPU c, run to completion, then compare what was expected.
-    local task op(int unsigned c, bit we, addr_t a, word_t d = '0, strb_t s = '1);
+    local function coh_op_seq make_op(bit we, addr_t a, word_t d, strb_t s = '1);
       coh_op_seq seq = coh_op_seq::type_id::create("op");
       seq.we    = we;
       seq.addr  = a;
       seq.wdata = d;
       seq.strb  = we ? s : '0;
+      return seq;
+    endfunction
+
+    local function void clear_logs();
       env.sb.clear_logs();
-      seq.start(env.cpu[c].sqr);
-      wait_cycles(3);
+      env.scov.clear_logs();
+    endfunction
+
+    local function void end_step(string what);
       n_step++;
       n_steps_total++;
-      check_step($sformatf("%s, step %0d (CPU%0d %s 0x%08h)", scen, n_step, c, we ? "store" : "load", a));
+      check_step($sformatf("%s, step %0d (%s)", scen, n_step, what));
+    endfunction
+
+    local function string op_name(int unsigned c, bit we, addr_t a);
+      return $sformatf("CPU%0d %s 0x%08h", c, we ? "store" : "load", a);
+    endfunction
+
+    // One access on CPU c, run to completion, then compare what was expected.
+    local task op(int unsigned c, bit we, addr_t a, word_t d = '0, strb_t s = '1);
+      coh_op_seq seq = make_op(we, a, d, s);
+      clear_logs();
+      seq.start(env.cpu[c].sqr);
+      wait_cycles(3);
+      end_step(op_name(c, we, a));
+    endtask
+
+    // Two accesses: CPU c first, the other CPU one cycle later. Both run to completion.
+    local task pair(int unsigned c, bit we1, addr_t a1, word_t d1, bit we2, addr_t a2, word_t d2 = '0);
+      coh_op_seq s1 = make_op(we1, a1, d1);
+      coh_op_seq s2 = make_op(we2, a2, d2);
+      clear_logs();
+      fork
+        s1.start(env.cpu[c].sqr);
+        begin
+          wait_cycles(1);
+          s2.start(env.cpu[1 - c].sqr);
+        end
+      join
+      wait_cycles(3);
+      end_step({op_name(c, we1, a1), ", then ", op_name(1 - c, we2, a2)});
     endtask
 
     local function void bus(cache_id_t src, bus_cmd_e cmd, addr_t a, bit hit = 0, bit dirty = 0);
@@ -156,6 +302,15 @@ package coh_test_pkg;
 
     local function void state(addr_t a, mesi_e s0, mesi_e s1);
       exp_state.push_back('{a, '{s0, s1}});
+    endfunction
+
+    // State s in cache c, I in the other one.
+    local function void only(addr_t a, int unsigned c, mesi_e s);
+      state(a, c == 0 ? s : I, c == 1 ? s : I);
+    endfunction
+
+    local function void race(int unsigned c, race_e kind);
+      exp_race.push_back('{cache_id_t'(c), kind});
     endfunction
 
     local function void check_step(string what);
@@ -183,9 +338,21 @@ package coh_test_pkg;
                                           get_line_addr(exp_state[i].addr), c, got.name(), exp_state[i].st[c].name()))
         end
 
+      ok = (env.scov.race_log.size() == exp_race.size());
+      if (ok) foreach (exp_race[i])
+        if (env.scov.race_log[i] != exp_race[i]) ok = 1'b0;
+      if (!ok) begin
+        string g = "  got:\n", e = "  expected:\n";
+        foreach (env.scov.race_log[i])
+          g = {g, $sformatf("    cache %0d %s\n", env.scov.race_log[i].c, env.scov.race_log[i].kind.name())};
+        foreach (exp_race[i]) e = {e, $sformatf("    cache %0d %s\n", exp_race[i].c, exp_race[i].kind.name())};
+        `uvm_error("RACE", {what, ": races\n", g, e})
+      end
+
       exp_bus.delete();
       exp_mem.delete();
       exp_state.delete();
+      exp_race.delete();
     endfunction
 
     local function string bus_got();
@@ -215,21 +382,34 @@ package coh_test_pkg;
     endfunction
 
     // -------------------------------------------------------------------------
-    // Scenarios. MSI (Stage 6): every load miss fills in S. Each scenario uses
-    // its own set, so lines left behind by earlier scenarios never interfere.
+    // Scenarios. MESI: a load miss fills E when the peer does not hold the line,
+    // S when it does. Each scenario uses its own set, so lines left behind by
+    // earlier scenarios never interfere.
     // -------------------------------------------------------------------------
     task run_seqs();
+      directed();
+      if (cfg.n_req > 0) begin
+        coh_stress_vseq v = coh_stress_vseq::type_id::create("stress");
+        foreach (v.sqr[i]) v.sqr[i] = env.cpu[i].sqr;
+        v.n_req     = cfg.n_req;
+        v.store_pct = cfg.store_pct;
+        $display("RANDOM: %0d requests per CPU, %0d%% stores", cfg.n_req, cfg.store_pct);
+        v.start(null);
+      end
+    endtask
+
+    local task directed();
       addr_t a, b, c;
 
       begin_scenario("cold load");
       a = line(1, 0);
-      bus(0, BUS_RD, a); mem(BUS_RD, a); state(a, S, I);       op(0, LD, a);
-                                         state(a, S, I);       op(0, LD, a + 4);   // hit
+      bus(0, BUS_RD, a); mem(BUS_RD, a); state(a, E, I);       op(0, LD, a);       // nobody else: E
+                                         state(a, E, I);       op(0, LD, a + 4);   // hit
 
       begin_scenario("shared read");
       a = line(2, 0);
-      bus(0, BUS_RD, a);       mem(BUS_RD, a); state(a, S, I); op(0, LD, a);
-      bus(1, BUS_RD, a, 1, 0); mem(BUS_RD, a); state(a, S, S); op(1, LD, a + 8);
+      bus(0, BUS_RD, a);       mem(BUS_RD, a); state(a, E, I); op(0, LD, a);
+      bus(1, BUS_RD, a, 1, 0); mem(BUS_RD, a); state(a, S, S); op(1, LD, a + 8);   // E peer -> S, both S
                                                state(a, S, S); op(0, LD, a + 8);   // hit
                                                state(a, S, S); op(1, LD, a);       // hit
 
@@ -254,22 +434,35 @@ package coh_test_pkg;
 
       begin_scenario("upgrade with a sharer");
       a = line(6, 0);
-      bus(0, BUS_RD, a);         mem(BUS_RD, a); state(a, S, I); op(0, LD, a);
+      bus(0, BUS_RD, a);         mem(BUS_RD, a); state(a, E, I); op(0, LD, a);
       bus(1, BUS_RD, a, 1, 0);   mem(BUS_RD, a); state(a, S, S); op(1, LD, a);
       bus(0, BUS_UPGR, a, 1, 0);                 state(a, M, I); op(0, ST, a + 28, 32'h5555_AAAA);  // no memory access
       bus(1, BUS_RD, a, 1, 1);   mem(BUS_WB, a); state(a, S, S); op(1, LD, a + 28);
       bus(1, BUS_UPGR, a, 1, 0);                 state(a, I, M); op(1, ST, a + 28, 32'h0000_00EE, 4'b0001);
                                                  state(a, I, M); op(1, LD, a + 28);  // hit
 
-      begin_scenario("upgrade without a sharer");
-      a = line(7, 0);
-      bus(0, BUS_RD, a);         mem(BUS_RD, a); state(a, S, I); op(0, LD, a);
+      begin_scenario("upgrade without a sharer");    // the sharer left by a silent clean eviction
+      a = line(7, 0); b = line(7, 1); c = line(7, 2);
+      bus(0, BUS_RD, a);         mem(BUS_RD, a); state(a, E, I); op(0, LD, a);
+      bus(1, BUS_RD, a, 1, 0);   mem(BUS_RD, a); state(a, S, S); op(1, LD, a);
+      if (WAYS == 1) begin
+        bus(1, BUS_RD, b);       mem(BUS_RD, b); state(a, S, I); op(1, LD, b);   // a evicted, CPU0 not told
+      end else begin
+        bus(1, BUS_RD, b);       mem(BUS_RD, b); state(b, I, E); op(1, LD, b);
+        bus(1, BUS_RD, c);       mem(BUS_RD, c); state(a, S, I); op(1, LD, c);   // victim = LRU = a
+      end
       bus(0, BUS_UPGR, a, 0, 0);                 state(a, M, I); op(0, ST, a, 32'h7777_0007);
+
+      begin_scenario("silent E to M");
+      a = line(14, 0);
+      bus(0, BUS_RD, a);         mem(BUS_RD, a); state(a, E, I); op(0, LD, a);
+                                                 state(a, M, I); op(0, ST, a + 4, 32'hE0E0_000E);  // no bus
+      bus(1, BUS_RD, a, 1, 1);   mem(BUS_WB, a); state(a, S, S); op(1, LD, a + 4);
 
       begin_scenario("sharer invalidated by BusRdX");
       a = line(8, 0);
-      bus(0, BUS_RD, a);        mem(BUS_RD, a);  state(a, S, I); op(0, LD, a);
-      bus(1, BUS_RDX, a, 1, 0); mem(BUS_RDX, a); state(a, I, M); op(1, ST, a + 4, 32'h8888_0008);
+      bus(0, BUS_RD, a);        mem(BUS_RD, a);  state(a, E, I); op(0, LD, a);
+      bus(1, BUS_RDX, a, 1, 0); mem(BUS_RDX, a); state(a, I, M); op(1, ST, a + 4, 32'h8888_0008);  // E peer -> I
       bus(0, BUS_RD, a, 1, 1);  mem(BUS_WB, a);  state(a, S, S); op(0, LD, a + 4);
 
       for (int unsigned o = 0; o < N_CACHES; o++) begin
@@ -279,33 +472,33 @@ package coh_test_pkg;
         bus(o, BUS_RDX, a); mem(BUS_RDX, a); state(a, o ? I : M, o ? M : I); op(o, ST, a + 8, 32'h9999_0009 + o);
         if (WAYS == 1) begin
           bus(o, BUS_WB, a); mem(BUS_WB, a); bus(o, BUS_RD, b); mem(BUS_RD, b);
-          state(a, I, I); state(b, o ? I : S, o ? S : I); op(o, LD, b);
+          state(a, I, I); state(b, o ? I : E, o ? E : I); op(o, LD, b);
         end else begin
           bus(o, BUS_RD, b); mem(BUS_RD, b); state(a, o ? I : M, o ? M : I); op(o, LD, b);
           bus(o, BUS_WB, a); mem(BUS_WB, a); bus(o, BUS_RD, c); mem(BUS_RD, c);
-          state(a, I, I); state(c, o ? I : S, o ? S : I); op(o, LD, c);  // victim = LRU = a
+          state(a, I, I); state(c, o ? I : E, o ? E : I); op(o, LD, c);  // victim = LRU = a
         end
-        bus(p, BUS_RD, a); mem(BUS_RD, a); state(a, o ? S : I, o ? I : S); op(p, LD, a + 8);  // memory has the written-back value
+        bus(p, BUS_RD, a); mem(BUS_RD, a); state(a, o ? E : I, o ? I : E); op(p, LD, a + 8);  // memory has the written-back value
       end
 
       begin_scenario("clean eviction is silent");
       a = line(10, 0); b = line(10, 1); c = line(10, 2);
-      bus(0, BUS_RD, a); mem(BUS_RD, a); state(a, S, I); op(0, LD, a);
+      bus(0, BUS_RD, a); mem(BUS_RD, a); state(a, E, I); op(0, LD, a);
       if (WAYS == 1) begin
-        bus(0, BUS_RD, b); mem(BUS_RD, b); state(a, I, I); state(b, S, I); op(0, LD, b);
+        bus(0, BUS_RD, b); mem(BUS_RD, b); state(a, I, I); state(b, E, I); op(0, LD, b);
       end else begin
-        bus(0, BUS_RD, b); mem(BUS_RD, b); state(b, S, I); op(0, LD, b);
-        bus(0, BUS_RD, c); mem(BUS_RD, c); state(a, I, I); state(c, S, I); op(0, LD, c);
+        bus(0, BUS_RD, b); mem(BUS_RD, b); state(b, E, I); op(0, LD, b);
+        bus(0, BUS_RD, c); mem(BUS_RD, c); state(a, I, I); state(c, E, I); op(0, LD, c);
       end
 
       if (WAYS == 2) begin
         begin_scenario("snoop invalidates the MRU way: first-invalid victim");
         a = line(11, 0); b = line(11, 1); c = line(11, 2);
-        bus(0, BUS_RD, a);        mem(BUS_RD, a);  state(a, S, I); op(0, LD, a);   // way 0
-        bus(0, BUS_RD, b);        mem(BUS_RD, b);  state(b, S, I); op(0, LD, b);   // way 1, LRU -> way 0
+        bus(0, BUS_RD, a);        mem(BUS_RD, a);  state(a, E, I); op(0, LD, a);   // way 0
+        bus(0, BUS_RD, b);        mem(BUS_RD, b);  state(b, E, I); op(0, LD, b);   // way 1, LRU -> way 0
         bus(1, BUS_RDX, b, 1, 0); mem(BUS_RDX, b); state(b, I, M); op(1, ST, b, 32'hBBBB_000B);
-        bus(0, BUS_RD, c);        mem(BUS_RD, c);  state(a, S, I); state(c, S, I); op(0, LD, c);  // fills way 1, keeps a
-                                                   state(a, S, I); op(0, LD, a);   // hit
+        bus(0, BUS_RD, c);        mem(BUS_RD, c);  state(a, E, I); state(c, E, I); op(0, LD, c);  // fills way 1, keeps a
+                                                   state(a, E, I); op(0, LD, a);   // hit
       end
 
       begin_scenario("both CPUs, same line, different words");
@@ -316,6 +509,46 @@ package coh_test_pkg;
       bus(1, BUS_RD, a, 1, 1);  mem(BUS_WB, a);  state(a, S, S); op(1, LD, a);
                                                  state(a, S, S); op(1, LD, a + 4);
                                                  state(a, S, S); op(1, LD, a + 8);
+
+      // Race 1: both hold S and both store. The winner upgrades; the loser was
+      // accepted as a store to S, but at its grant the line is gone: BusRdX, and
+      // the winner's M copy supplies the data.
+      for (int unsigned w = 0; w < N_CACHES; w++) begin
+        int unsigned l = 1 - w;
+        begin_scenario($sformatf("race: upgrade lost, CPU%0d wins", w));
+        a = line(15 + w, 0);
+        bus(0, BUS_RD, a);       mem(BUS_RD, a); state(a, E, I); op(0, LD, a);
+        bus(1, BUS_RD, a, 1, 0); mem(BUS_RD, a); state(a, S, S); op(1, LD, a);
+        bus(w, BUS_UPGR, a, 1, 0); bus(l, BUS_RDX, a, 1, 1); race(l, RACE_UPGR); only(a, l, M);
+        pair(w, ST, a + 4, 32'hA1A1_0000 + w, ST, a + 8, 32'hB2B2_0000 + w);
+        bus(w, BUS_RD, a, 1, 1); mem(BUS_WB, a); state(a, S, S); op(w, LD, a + 4);  // winner's store kept
+                                                 state(a, S, S); op(w, LD, a + 8);  // loser's store on top
+      end
+
+      // Race 2: cache o misses with a dirty victim x; before o's grant the peer
+      // takes x (BusRd: o's x -> S, memory updated; BusRdX: o's x -> I). At the
+      // grant the victim is clean, so o skips the WriteBack and just fills.
+      for (int unsigned o = 0; o < N_CACHES; o++)
+        for (int unsigned v = 0; v < 2; v++) begin
+          int unsigned p = 1 - o;
+          bit          pwe = v[0];
+          begin_scenario($sformatf("race: dirty victim snooped by a %s, CPU%0d evicting", pwe ? "BusRdX" : "BusRd", o));
+          a = line(17 + 2 * o + v, 0); b = line(17 + 2 * o + v, 1); c = line(17 + 2 * o + v, 2);
+          bus(o, BUS_RDX, a); mem(BUS_RDX, a); only(a, o, M); op(o, ST, a + 12, 32'hD1D1_0000 + 2 * o + v);
+          if (WAYS == 2) begin
+            bus(o, BUS_RD, b); mem(BUS_RD, b); only(b, o, E); op(o, LD, b);  // a is now LRU
+          end
+          if (pwe) begin
+            bus(p, BUS_RDX, a, 1, 1);                  race(o, RACE_WB_TO_I); only(a, p, M);
+          end else begin
+            bus(p, BUS_RD, a, 1, 1);  mem(BUS_WB, a);  race(o, RACE_WB_TO_S); only(a, p, S);
+          end
+          bus(o, BUS_RD, c); mem(BUS_RD, c); only(c, o, E);
+          pair(p, pwe, a + 12, 32'h0000_EE00, LD, c);
+          if (pwe) begin
+            bus(o, BUS_RD, a, 1, 1); mem(BUS_WB, a); state(a, S, S); op(o, LD, a + 12);
+          end
+        end
 
       $display("DIRECTED: %0d scenarios, %0d steps", n_scen, n_steps_total);
     endtask

@@ -58,3 +58,9 @@ C9 @@ kill @@ rtl/cache_ctrl.sv @@ end else if (upgr_done) begin\n      tag_wr_e
 C10 @@ kill @@ rtl/cache_ctrl.sv @@       tag_wr_en    = hit;\n      tag_wr_way   = hit_way; @@       tag_wr_en    = hit && (snoop_cmd != BUS_UPGR);\n      tag_wr_way   = hit_way; @@ BusUpgr snoop ignored: the sharer keeps S
 C11 @@ kill @@ rtl/cache_ctrl.sv @@ assign snoop_rdata      = data_b_rdata[snoop_way_q]; @@ assign snoop_rdata      = data_b_rdata[0]; @@ Snoop data always from way 0
 C12 @@ kill @@ rtl/snoop_bus.sv @@ else                 mem_needed = 1'b0; @@ else                 mem_needed = 1'b1; @@ BusRdX from a Modified peer also reads memory, which overwrites the peer's line
+
+# Performance counters (Stage 8)
+P1 @@ kill @@ rtl/perf_counters.sv @@ if (rst || clear) cnt[i] <= '0; @@ if (rst) cnt[i] <= '0; @@ Counter clear ignored
+P2 @@ kill @@ rtl/coherent_top.sv @@ snp_resp_valid && snp_hit && (snoop_cmd != BUS_RD); @@ snp_resp_valid && snp_hit; @@ Invalidation counter also counts BusRd snoop hits
+P3 @@ kill @@ rtl/coherent_top.sv @@ assign perf_ev[P + PERF_WAIT]   = breq || bgnt; @@ assign perf_ev[P + PERF_WAIT]   = bgnt; @@ Wait counter misses the cycles spent waiting for the grant
+P4 @@ kill @@ rtl/coherent_top.sv @@ assign perf_ev[P + PERF_SUPPLY] = snp_resp_valid && snp_dirty; @@ assign perf_ev[P + PERF_SUPPLY] = snp_resp_valid && snp_hit; @@ Supply counter counts clean snoop hits too

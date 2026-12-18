@@ -138,4 +138,37 @@ package cache_pkg;
     return s == MESI_M;
   endfunction
 
+  // ---------------------------------------------------------------------------
+  // Performance counters (coherent_top). Counter c * N_PERF_CACHE + k is event k
+  // of cache c; the system counters follow the per-cache ones.
+  // ---------------------------------------------------------------------------
+  localparam int unsigned PERF_W = 32;  // wraps after 2^32 events (43 s at 100 MHz)
+  typedef logic [PERF_W-1:0] perf_t;
+
+  localparam int unsigned PERF_LOAD     = 0;  // load accepted
+  localparam int unsigned PERF_STORE    = 1;  // store accepted
+  localparam int unsigned PERF_FILL     = 2;  // BusRd or BusRdX issued (a miss)
+  localparam int unsigned PERF_UPGR     = 3;  // BusUpgr issued (store to S)
+  localparam int unsigned PERF_WB       = 4;  // WriteBack issued (dirty eviction)
+  localparam int unsigned PERF_INVAL    = 5;  // valid line invalidated by a BusRdX/BusUpgr snoop
+  localparam int unsigned PERF_SUPPLY   = 6;  // snoop hit an M line: this cache supplied the data
+  localparam int unsigned PERF_WAIT     = 7;  // cycle with bus_req or bus_gnt: the CPU is blocked on the bus
+  localparam int unsigned N_PERF_CACHE  = 8;
+
+  localparam int unsigned PERF_CYCLES   = 0;  // every cycle
+  localparam int unsigned PERF_BUS_BUSY = 1;  // bus not idle
+  localparam int unsigned PERF_MEM_RD   = 2;  // memory read issued
+  localparam int unsigned PERF_MEM_WR   = 3;  // memory write (WriteBack) issued
+  localparam int unsigned N_PERF_SYS    = 4;
+
+  localparam int unsigned N_PERF        = N_CACHES * N_PERF_CACHE + N_PERF_SYS;
+
+  function automatic int unsigned perf_cache_idx(int unsigned c, int unsigned k);
+    return c * N_PERF_CACHE + k;
+  endfunction
+
+  function automatic int unsigned perf_sys_idx(int unsigned k);
+    return N_CACHES * N_PERF_CACHE + k;
+  endfunction
+
 endpackage

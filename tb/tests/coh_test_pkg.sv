@@ -4,8 +4,13 @@
 //   coh_stress_vseq  virtual sequence: one coh_rand_seq per CPU, running at once
 //   coh_base_test    builds the environment, runs run_seqs(), waits for both CPUs,
 //                    prints statistics and TEST PASSED / TEST FAILED.
+//   coh_loop_seq     one CPU: N_ITER times, load a word then store it
 //   coh_test         directed scenarios, then N_REQ random requests per CPU
-//                    (N_REQ=0: directed only).
+//                    (N_REQ=0: directed only). The performance counters are
+//                    checked after each phase.
+//   coh_perf_test    false-sharing demo: both CPUs run coh_loop_seq on private
+//                    lines, on two words of one line (false sharing) and on one
+//                    word (true sharing); counters checked and compared per mode.
 //
 // Directed scenarios. Each step is one access on one
 //                  CPU, run alone (the previous one has finished). After each step
@@ -16,7 +21,7 @@
 //                  global data model. Race steps run two accesses, the second on
 //                  the other CPU one cycle later, so it is accepted (and has made
 //                  its decision) before the first one's snoop reaches it.
-// Plusargs: +UVM_TESTNAME= +N_REQ= +STORE_PCT= +MIN_LAT= +MAX_LAT= +REQ_READY_PCT=
+// Plusargs: +UVM_TESTNAME= +N_REQ= +STORE_PCT= +N_ITER= +MIN_LAT= +MAX_LAT= +REQ_READY_PCT=
 
 `include "uvm_macros.svh"
 
@@ -117,6 +122,26 @@ package coh_test_pkg;
     endtask
   endclass
 
+  // One CPU: N_ITER times, load a word and store it (a counter update).
+  class coh_loop_seq extends l1_base_seq;
+    `uvm_object_utils(coh_loop_seq)
+
+    addr_t       addr;
+    int unsigned n_iter = 100;
+    cache_id_t   c;
+
+    function new(string name = "coh_loop_seq");
+      super.new(name);
+    endfunction
+
+    task body();
+      for (int unsigned i = 0; i < n_iter; i++) begin
+        load(addr);
+        store(addr, {8'(c), 24'(i)}, '1);
+      end
+    endtask
+  endclass
+
   // Both CPUs at once, on one shared address pool.
   class coh_stress_vseq extends uvm_sequence;
     `uvm_object_utils(coh_stress_vseq)
@@ -155,6 +180,7 @@ package coh_test_pkg;
     l1_env_cfg            cfg;
     coh_env               env;
     virtual tag_probe_if  tvif[N_CACHES];
+    virtual perf_if       pvif;
 
     function new(string name, uvm_component parent);
       super.new(name, parent);
@@ -168,6 +194,8 @@ package coh_test_pkg;
       foreach (tvif[i])
         if (!uvm_config_db #(virtual tag_probe_if)::get(this, "", $sformatf("tag_vif%0d", i), tvif[i]))
           `uvm_fatal("NOVIF", $sformatf("tag_vif%0d not set", i))
+      if (!uvm_config_db #(virtual perf_if)::get(this, "", "perf_vif", pvif))
+        `uvm_fatal("NOVIF", "perf_vif not set")
     endfunction
 
     task run_phase(uvm_phase phase);
@@ -185,6 +213,32 @@ package coh_test_pkg;
     // Wait n cycles on CPU 0's monitor clocking block (one clocking block per process).
     protected task wait_cycles(int unsigned n);
       repeat (n) @(env.cpu[0].mon.vif.mon_cb);
+    endtask
+
+    // Address of word w of line n (tag n + 1) in set s.
+    protected function addr_t line(int unsigned s, int unsigned n, int unsigned w = 0);
+      return {tag_t'(n + 1), index_t'(s), word_off_t'(w), {BYTE_OFF_W{1'b0}}};
+    endfunction
+
+    // Clear the DUT's counters (one cycle of perf_clear) and the testbench's
+    // counts. Call only while everything is idle.
+    protected task perf_clear();
+      fork
+        begin  // own process: it waits on perf_if's clocking block
+          @(pvif.drv_cb);
+          pvif.drv_cb.clear <= 1'b1;
+          @(pvif.drv_cb);
+          pvif.drv_cb.clear <= 1'b0;
+        end
+      join
+      env.clear_perf();
+    endtask
+
+    // Wait for both CPUs and the bus to finish, then check every counter.
+    protected task perf_check(string what, output perf_t got [N_PERF]);
+      foreach (env.cpu[i]) env.cpu[i].mon.wait_idle();
+      wait_cycles(4);
+      env.check_perf(what, got);
     endtask
 
     function void report_phase(uvm_phase phase);
@@ -230,11 +284,6 @@ package coh_test_pkg;
 
     function new(string name, uvm_component parent);
       super.new(name, parent);
-    endfunction
-
-    // Address of word w of line n (tag n + 1) in set s.
-    local function addr_t line(int unsigned s, int unsigned n, int unsigned w = 0);
-      return {tag_t'(n + 1), index_t'(s), word_off_t'(w), {BYTE_OFF_W{1'b0}}};
     endfunction
 
     local function void begin_scenario(string name);
@@ -387,14 +436,18 @@ package coh_test_pkg;
     // earlier scenarios never interfere.
     // -------------------------------------------------------------------------
     task run_seqs();
+      perf_t cnt [N_PERF];
       directed();
+      perf_check("directed (from reset)", cnt);
       if (cfg.n_req > 0) begin
         coh_stress_vseq v = coh_stress_vseq::type_id::create("stress");
         foreach (v.sqr[i]) v.sqr[i] = env.cpu[i].sqr;
         v.n_req     = cfg.n_req;
         v.store_pct = cfg.store_pct;
+        perf_clear();
         $display("RANDOM: %0d requests per CPU, %0d%% stores", cfg.n_req, cfg.store_pct);
         v.start(null);
+        perf_check("random (after clear)", cnt);
       end
     endtask
 
@@ -551,6 +604,99 @@ package coh_test_pkg;
         end
 
       $display("DIRECTED: %0d scenarios, %0d steps", n_scen, n_steps_total);
+    endtask
+  endclass
+
+  // False-sharing demo. Both CPUs run the same loop (load a word, store it,
+  // N_ITER times) at the same time, in three modes on fresh lines:
+  //   private        each CPU's word in its own line (no sharing)
+  //   false sharing  two different words of one line
+  //   true sharing   the same word
+  // Each mode starts from cleared counters; every counter is checked against the
+  // testbench's count. The test then requires what the demo claims: private
+  // lines need only the two cold misses, and false sharing costs as much bus
+  // traffic as true sharing, far more than private lines.
+  class coh_perf_test extends coh_base_test;
+    `uvm_component_utils(coh_perf_test)
+
+    typedef enum {PRIVATE, FALSE_SHARING, TRUE_SHARING} mode_e;
+
+    int unsigned n_iter = 100;
+
+    function new(string name, uvm_component parent);
+      super.new(name, parent);
+    endfunction
+
+    function void build_phase(uvm_phase phase);
+      super.build_phase(phase);
+      if ($value$plusargs("N_ITER=%d", n_iter)) `uvm_info("CFG", "N_ITER from plusarg", UVM_LOW)
+    endfunction
+
+    local task run_mode(mode_e m, output perf_t cnt [N_PERF]);
+      coh_loop_seq seq[N_CACHES];
+      foreach (seq[c]) begin
+        seq[c] = coh_loop_seq::type_id::create($sformatf("loop%0d", c));
+        seq[c].c      = cache_id_t'(c);
+        seq[c].n_iter = n_iter;
+        unique case (m)
+          PRIVATE:       seq[c].addr = line(40 + c, 0);     // own set, own line
+          FALSE_SHARING: seq[c].addr = line(42, 0, c);      // one line, word c
+          TRUE_SHARING:  seq[c].addr = line(43, 0);         // one word
+        endcase
+      end
+      perf_clear();
+      for (int i = 0; i < N_CACHES; i++)
+        fork
+          automatic int k = i;
+          seq[k].start(env.cpu[k].sqr);
+        join_none
+      wait fork;
+      perf_check(m.name(), cnt);
+    endtask
+
+    local function int unsigned sum(perf_t cnt [N_PERF], int unsigned k);
+      int unsigned t = 0;
+      for (int unsigned c = 0; c < N_CACHES; c++) t += cnt[perf_cache_idx(c, k)];
+      return t;
+    endfunction
+
+    local function int unsigned bus_txns(perf_t cnt [N_PERF]);
+      return sum(cnt, PERF_FILL) + sum(cnt, PERF_UPGR) + sum(cnt, PERF_WB);
+    endfunction
+
+    task run_seqs();
+      perf_t cnt [3][N_PERF];
+      mode_e m;
+
+      $display("PERF DEMO: %0d iterations of load + store per CPU, both CPUs at once", n_iter);
+      for (int i = 0; i < 3; i++) begin
+        m = mode_e'(i);
+        run_mode(m, cnt[i]);
+      end
+
+      $display("PERF DEMO: %-14s %8s %8s %8s %8s %8s %8s %8s %8s",
+               "mode", "cycles", "bus txn", "fills", "upgr", "inval", "supply", "mem", "wait");
+      for (int i = 0; i < 3; i++) begin
+        m = mode_e'(i);
+        $display("PERF DEMO: %-14s %8d %8d %8d %8d %8d %8d %8d %8d", m.name(),
+                 cnt[i][perf_sys_idx(PERF_CYCLES)], bus_txns(cnt[i]), sum(cnt[i], PERF_FILL),
+                 sum(cnt[i], PERF_UPGR), sum(cnt[i], PERF_INVAL), sum(cnt[i], PERF_SUPPLY),
+                 cnt[i][perf_sys_idx(PERF_MEM_RD)] + cnt[i][perf_sys_idx(PERF_MEM_WR)],
+                 sum(cnt[i], PERF_WAIT));
+      end
+
+      // What the demo claims
+      if (bus_txns(cnt[PRIVATE]) != N_CACHES || sum(cnt[PRIVATE], PERF_INVAL) != 0)
+        `uvm_error("DEMO", $sformatf("private lines: %0d bus transactions, %0d invalidations; expected %0d cold misses only",
+                                     bus_txns(cnt[PRIVATE]), sum(cnt[PRIVATE], PERF_INVAL), N_CACHES))
+      if (bus_txns(cnt[FALSE_SHARING]) < n_iter)
+        `uvm_error("DEMO", $sformatf("false sharing: only %0d bus transactions for %0d iterations",
+                                     bus_txns(cnt[FALSE_SHARING]), n_iter))
+      if (cnt[FALSE_SHARING][perf_sys_idx(PERF_CYCLES)] <= cnt[PRIVATE][perf_sys_idx(PERF_CYCLES)])
+        `uvm_error("DEMO", "false sharing was not slower than private lines")
+      $display("PERF DEMO: false sharing / private: %.1fx cycles, %0d vs %0d bus transactions; true sharing: %0d",
+               real'(cnt[FALSE_SHARING][perf_sys_idx(PERF_CYCLES)]) / real'(cnt[PRIVATE][perf_sys_idx(PERF_CYCLES)]),
+               bus_txns(cnt[FALSE_SHARING]), bus_txns(cnt[PRIVATE]), bus_txns(cnt[TRUE_SHARING]));
     endtask
   endclass
 

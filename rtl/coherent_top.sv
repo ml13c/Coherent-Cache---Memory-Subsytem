@@ -1,6 +1,10 @@
-// coherent_top: two L1 caches behind the atomic snooping bus. CPU ports are
-// arrays indexed by cache; the memory port is the bus's line channel master.
-// Everything here is synthesizable; the CPUs and memory are outside.
+// coherent_top: two L1 caches behind the atomic snooping bus, plus performance
+// counters. CPU ports are arrays indexed by cache; the memory port is the bus's
+// line channel master. Everything here is synthesizable; the CPUs and memory are
+// outside.
+//
+// The counter events are defined here, from signals that already cross the
+// cache/bus boundary (cache_pkg lists them), so no cache or bus logic changes.
 
 module coherent_top
   import cache_pkg::*;
@@ -27,8 +31,15 @@ module coherent_top
   input  logic                mem_resp_valid,
   output logic                mem_resp_ready,
   input  line_t               mem_resp_rdata,
-  input  logic                mem_resp_shared
+  input  logic                mem_resp_shared,
+
+  // Performance counters (cache_pkg: PERF_*). clear zeroes them all.
+  input  logic                perf_clear,
+  output perf_t               perf_cnt [N_PERF]
 );
+
+  localparam int unsigned PERF_SYS_BASE = N_CACHES * N_PERF_CACHE;
+  wire logic [N_PERF-1:0] perf_ev;
 
   logic [N_CACHES-1:0] bus_req, bus_gnt;
   logic [N_CACHES-1:0] c_req_valid, c_req_ready, c_resp_valid, c_resp_ready;
@@ -85,6 +96,17 @@ module coherent_top
     assign lresp_valid         = c_resp_valid[i];
     assign c_resp_ready[i]     = lresp_ready;
 
+    // Performance events of this cache
+    localparam int unsigned P = i * N_PERF_CACHE;
+    assign perf_ev[P + PERF_LOAD]   = req_valid && req_ready && !req_we;
+    assign perf_ev[P + PERF_STORE]  = req_valid && req_ready && req_we;
+    assign perf_ev[P + PERF_FILL]   = lreq_valid && lreq_ready && (lreq_cmd == BUS_RD || lreq_cmd == BUS_RDX);
+    assign perf_ev[P + PERF_UPGR]   = lreq_valid && lreq_ready && (lreq_cmd == BUS_UPGR);
+    assign perf_ev[P + PERF_WB]     = lreq_valid && lreq_ready && (lreq_cmd == BUS_WB);
+    assign perf_ev[P + PERF_INVAL]  = snp_resp_valid && snp_hit && (snoop_cmd != BUS_RD);
+    assign perf_ev[P + PERF_SUPPLY] = snp_resp_valid && snp_dirty;
+    assign perf_ev[P + PERF_WAIT]   = breq || bgnt;
+
     l1_cache u_l1 (
       .clk, .rst,
       .cpu_req_valid  (req_valid),   .cpu_req_ready (req_ready),
@@ -105,5 +127,15 @@ module coherent_top
   end
 
   snoop_bus u_bus (.*);
+
+  // System events
+  assign perf_ev[PERF_SYS_BASE + PERF_CYCLES]   = 1'b1;
+  assign perf_ev[PERF_SYS_BASE + PERF_BUS_BUSY] = |bus_gnt;
+  assign perf_ev[PERF_SYS_BASE + PERF_MEM_RD]   = mem_req_valid && mem_req_ready && (mem_req_cmd != BUS_WB);
+  assign perf_ev[PERF_SYS_BASE + PERF_MEM_WR]   = mem_req_valid && mem_req_ready && (mem_req_cmd == BUS_WB);
+
+  perf_counters #(.N(N_PERF)) u_perf (
+    .clk, .rst, .clear(perf_clear), .ev(perf_ev), .cnt(perf_cnt)
+  );
 
 endmodule

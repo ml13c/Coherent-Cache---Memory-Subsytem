@@ -9,7 +9,8 @@
 # tree_<pid>), never to the repo. For seeds 1, 2, 3 in turn it runs tb_top +
 # l1_test (one cache), then tb_coh + coh_test (two caches: directed scenarios,
 # then N_REQ random requests per CPU), at the default WAYS, and stops at the
-# first failure. Mutants of rtl/snoop_bus.sv skip tb_top, which has no bus.
+# first failure. Mutants only in files tb_top does not instantiate (snoop_bus,
+# coherent_top, perf_counters) skip it.
 # The checks that fired are read from the log: UVM message IDs ([DATA], [TRAFFIC], [WAY], ...),
 # assertion labels ([a_...]), covergroup illegal bins and build failures.
 # One result file per mutant goes to sim/out/mutants/results/; the summary
@@ -66,9 +67,10 @@ run_one() {
     OLD="$old" NEW="$new" perl -0777 -i -pe '$o=$ENV{OLD}; $n=$ENV{NEW}; $o=~s/\\n/\n/g; $n=~s/\\n/\n/g; s/\Q$o\E/$n/' "$tree/$file"
   done < <(grep -vE '^\s*(#|$)' "$LIST" | awk -F"$SEP" -v id="$id" '$1==id')
 
-  # Bus-only mutants cannot affect the single-cache bench.
+  # Mutants outside l1_cache cannot affect the single-cache bench.
   local tops=(tb_top tb_coh)
-  if ! grep -vE '^\s*(#|$)' "$LIST" | awk -F"$SEP" -v id="$id" '$1==id {print $3}' | grep -qv '^rtl/snoop_bus.sv$'; then
+  if ! grep -vE '^\s*(#|$)' "$LIST" | awk -F"$SEP" -v id="$id" '$1==id {print $3}' \
+       | grep -qvE '^rtl/(snoop_bus|coherent_top|perf_counters)\.sv$'; then
     tops=(tb_coh)
   fi
 

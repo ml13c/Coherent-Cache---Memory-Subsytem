@@ -7,8 +7,19 @@
 //   coh_state_cov           per-cache MESI events from coh_probe_if: CPU transitions
 //                           (checked legal), snoop command x state, evictions, races;
 //                           keeps a race log for directed tests
+//   coh_perf_monitor        samples the performance counters every cycle and models
+//                           the cycle counter (rst and clear reset it)
 //   coh_env                 one cpu_agent per cache, memory monitor, bus monitor,
-//                           scoreboard, both coverage components and the memory model
+//                           scoreboard, both coverage components, the performance
+//                           monitor and the memory model. check_perf() compares
+//                           every counter with the testbench's own count.
+//
+// Performance counter check. The scoreboard counts each event from the monitors:
+// loads and stores from the CPU monitors, wait cycles as response cycle - accept
+// cycle - 1 per access (a hit waits 0), fills, upgrades, WriteBacks, invalidations
+// and supplied lines from the bus monitor, memory reads and writes from the line
+// monitor. The bus monitor counts busy cycles. check_perf() runs only while
+// everything is idle, so an event can never straddle a clear or a check.
 //
 // Global data check. Every access has a commit cycle: a hit commits in its accept
 // cycle, a miss or upgrade in the cycle its fill or upgrade writes the line. Both
@@ -53,6 +64,7 @@ package coh_env_pkg;
 
     uvm_analysis_port #(bus_item) ap;
     virtual bus_probe_if vif;
+    perf_t               n_busy = '0;  // busy cycles since the last clear_busy()
 
     function new(string name, uvm_component parent);
       super.new(name, parent);
@@ -67,6 +79,7 @@ package coh_env_pkg;
     task run_phase(uvm_phase phase);
       forever begin
         @(vif.mon_cb);
+        if (vif.mon_cb.busy === 1'b1) n_busy++;
         if (vif.mon_cb.done === 1'b1) begin
           bus_item t = bus_item::type_id::create("t");
           t.src       = vif.mon_cb.owner;
@@ -78,6 +91,10 @@ package coh_env_pkg;
         end
       end
     endtask
+
+    function void clear_busy();
+      n_busy = '0;
+    endfunction
   endclass
 
   `uvm_analysis_imp_decl(_cpu0)
@@ -109,6 +126,9 @@ package coh_env_pkg;
     int unsigned n_data_checks;
     int unsigned n_wb_checks;
 
+    // Expected performance counters (cycles and bus busy are counted elsewhere)
+    perf_t exp_perf [N_PERF];
+
     function new(string name, uvm_component parent);
       super.new(name, parent);
     endfunction
@@ -119,6 +139,7 @@ package coh_env_pkg;
       mem_imp  = new("mem_imp", this);
       bus_imp  = new("bus_imp", this);
       model    = new();
+      clear_perf();
     endfunction
 
     function void write_cpu0(cpu_item t); check_cpu(0, t); endfunction
@@ -126,6 +147,8 @@ package coh_env_pkg;
 
     local function void check_cpu(int unsigned c, cpu_item t);
       n_resp[c]++;
+      exp_perf[perf_cache_idx(c, t.we ? PERF_STORE : PERF_LOAD)]++;
+      exp_perf[perf_cache_idx(c, PERF_WAIT)] += perf_t'(t.resp_cycle - t.accept_cycle - 1);
       if (t.we) begin
         n_stores[c]++;
         model.store(t.addr, t.wdata, t.strb);
@@ -144,6 +167,7 @@ package coh_env_pkg;
     function void write_mem(line_item t);
       mem_log.push_back(t);
       n_mem[t.cmd]++;
+      exp_perf[perf_sys_idx(t.cmd == BUS_WB ? PERF_MEM_WR : PERF_MEM_RD)]++;
       if (t.cmd == BUS_WB) begin
         line_t exp = model.line_value(t.addr);
         n_wb_checks++;
@@ -153,14 +177,26 @@ package coh_env_pkg;
     endfunction
 
     function void write_bus(bus_item t);
+      int unsigned peer = N_CACHES - 1 - t.src;
       bus_log.push_back(t);
       n_bus[t.cmd]++;
       if (t.snp_dirty) n_peer_dirty++;
+      unique case (t.cmd)
+        BUS_RD, BUS_RDX: exp_perf[perf_cache_idx(t.src, PERF_FILL)]++;
+        BUS_UPGR:        exp_perf[perf_cache_idx(t.src, PERF_UPGR)]++;
+        BUS_WB:          exp_perf[perf_cache_idx(t.src, PERF_WB)]++;
+      endcase
+      if (t.cmd != BUS_RD && t.cmd != BUS_WB && t.snp_hit) exp_perf[perf_cache_idx(peer, PERF_INVAL)]++;
+      if (t.snp_dirty) exp_perf[perf_cache_idx(peer, PERF_SUPPLY)]++;
     endfunction
 
     function void clear_logs();
       bus_log.delete();
       mem_log.delete();
+    endfunction
+
+    function void clear_perf();
+      foreach (exp_perf[i]) exp_perf[i] = '0;
     endfunction
 
     function void print_stats();
@@ -352,6 +388,34 @@ package coh_env_pkg;
     endfunction
   endclass
 
+  class coh_perf_monitor extends uvm_component;
+    `uvm_component_utils(coh_perf_monitor)
+
+    virtual perf_if vif;
+    perf_t          cnt [N_PERF];  // counters as sampled at the last edge
+    perf_t          exp_cycles;    // the cycle counter's value at the last edge
+    local perf_t    cycles = '0;   // model: value after the last edge
+
+    function new(string name, uvm_component parent);
+      super.new(name, parent);
+    endfunction
+
+    function void build_phase(uvm_phase phase);
+      if (!uvm_config_db #(virtual perf_if)::get(this, "", "perf_vif", vif))
+        `uvm_fatal("NOVIF", "perf_vif not set")
+    endfunction
+
+    task run_phase(uvm_phase phase);
+      forever begin
+        @(vif.mon_cb);
+        cnt        = vif.mon_cb.cnt;
+        exp_cycles = cycles;
+        if (vif.mon_cb.rst === 1'b1 || vif.mon_cb.clear === 1'b1) cycles = '0;
+        else                                                      cycles++;
+      end
+    endtask
+  endclass
+
   class coh_env extends uvm_env;
     `uvm_component_utils(coh_env)
 
@@ -362,6 +426,7 @@ package coh_env_pkg;
     coh_scoreboard sb;
     coh_coverage   cov;
     coh_state_cov  scov;
+    coh_perf_monitor pmon;
     mem_model      mem;
 
     function new(string name, uvm_component parent);
@@ -380,6 +445,7 @@ package coh_env_pkg;
       sb      = coh_scoreboard::type_id::create("sb", this);
       cov     = coh_coverage::type_id::create("cov", this);
       scov    = coh_state_cov::type_id::create("scov", this);
+      pmon    = coh_perf_monitor::type_id::create("pmon", this);
       mem     = new(lvif);
       mem.min_lat       = cfg.min_lat;
       mem.max_lat       = cfg.max_lat;
@@ -397,6 +463,36 @@ package coh_env_pkg;
     task run_phase(uvm_phase phase);
       fork mem.run(); join_none
     endtask
+
+    // Start counting from zero: call in the cycle the DUT's counters are cleared,
+    // with everything idle.
+    function void clear_perf();
+      sb.clear_perf();
+      bus_mon.clear_busy();
+    endfunction
+
+    // Compare every counter with the testbench's count. Call only while idle, at
+    // least one cycle after the last event. Returns the DUT's counters.
+    function void check_perf(string what, output perf_t got [N_PERF]);
+      perf_t exp [N_PERF] = sb.exp_perf;
+      int unsigned n_bad;
+      exp[perf_sys_idx(PERF_CYCLES)]   = pmon.exp_cycles;
+      exp[perf_sys_idx(PERF_BUS_BUSY)] = bus_mon.n_busy;
+      got = pmon.cnt;
+      foreach (exp[i])
+        if (got[i] !== exp[i]) begin
+          n_bad++;
+          `uvm_error("PERF", $sformatf("%s: counter %s is %0d, expected %0d", what, perf_name(i), got[i], exp[i]))
+        end
+      $display("PERF %s: %0d counters checked, %0d mismatches", what, N_PERF, n_bad);
+    endfunction
   endclass
+
+  function automatic string perf_name(int unsigned i);
+    string k[N_PERF_CACHE] = '{"load", "store", "fill", "upgrade", "writeback", "inval", "supply", "wait"};
+    string g[N_PERF_SYS]   = '{"cycles", "bus_busy", "mem_rd", "mem_wr"};
+    if (i < N_CACHES * N_PERF_CACHE) return $sformatf("C%0d.%s", i / N_PERF_CACHE, k[i % N_PERF_CACHE]);
+    return g[i - N_CACHES * N_PERF_CACHE];
+  endfunction
 
 endpackage

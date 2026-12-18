@@ -20,6 +20,7 @@ module tb_coh;
   cpu_if  cif0 (.clk, .rst);
   cpu_if  cif1 (.clk, .rst);
   line_if lif  (.clk, .rst);
+  perf_if pif  (.clk, .rst);
 
   logic [N_CACHES-1:0] t_req_valid, t_req_ready, t_req_we, t_resp_valid;
   addr_t               t_req_addr   [N_CACHES];
@@ -47,7 +48,8 @@ module tb_coh;
     .mem_req_cmd    (lif.req_cmd),    .mem_req_addr   (lif.req_addr),
     .mem_req_wdata  (lif.req_wdata),
     .mem_resp_valid (lif.resp_valid), .mem_resp_ready (lif.resp_ready),
-    .mem_resp_rdata (lif.resp_rdata), .mem_resp_shared(lif.resp_shared)
+    .mem_resp_rdata (lif.resp_rdata), .mem_resp_shared(lif.resp_shared),
+    .perf_clear     (pif.clear),      .perf_cnt       (pif.cnt)
   );
 
   // ---------------------------------------------------------------------------
@@ -116,7 +118,8 @@ module tb_coh;
   bind tag_array  tag_probe_if u_tprobe (.tags, .states);
   bind snoop_bus  bus_probe_if u_bprobe (
     .clk, .done(c_resp_valid[owner_q] && c_resp_ready[owner_q]),
-    .owner(owner_q), .cmd(cmd_q), .addr(addr_q), .snp_hit(snp_hit_q), .snp_dirty(snp_dirty_q)
+    .owner(owner_q), .cmd(cmd_q), .addr(addr_q), .snp_hit(snp_hit_q), .snp_dirty(snp_dirty_q),
+    .busy(state_q != B_IDLE)
   );
 
   initial begin
@@ -136,6 +139,7 @@ module tb_coh;
                                                dut.g_cache[1].u_l1.u_ctrl.u_cprobe);
     uvm_config_db #(virtual bus_probe_if)::set(null, "uvm_test_top.env.*", "bus_vif", dut.u_bus.u_bprobe);
     uvm_config_db #(virtual line_if)::set(null, "uvm_test_top.*", "line_vif", lif);
+    uvm_config_db #(virtual perf_if)::set(null, "uvm_test_top*", "perf_vif", pif);
     run_test();
   end
 

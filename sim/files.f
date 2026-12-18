@@ -8,6 +8,7 @@ rtl/data_array.sv
 rtl/cache_ctrl.sv
 rtl/l1_cache.sv
 rtl/snoop_bus.sv
+rtl/perf_counters.sv
 rtl/coherent_top.sv
 
 # Testbench infrastructure
@@ -17,6 +18,7 @@ tb/env/probe_if.sv
 tb/env/tag_probe_if.sv
 tb/env/bus_probe_if.sv
 tb/env/coh_probe_if.sv
+tb/env/perf_if.sv
 tb/sva/handshake_sva.sv
 tb/sva/line_channel_sva.sv
 tb/sva/cpu_port_sva.sv

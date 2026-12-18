@@ -30,7 +30,8 @@ Stages 1–5 built and verified one `l1_cache` connected directly to the memory 
 | `cache_ctrl` | Controller FSM: lookup, victim, miss path, snoop response | All policy in one place |
 | `l1_cache` | Cache top: arrays + controller | The unit that is verified and synthesized alone |
 | `snoop_bus` | Arbiter, transaction sequencing, memory master | The only shared block; a cache never needs to know its peer |
-| `coherent_top` | Two caches + bus | System top for Stages 6–9 |
+| `perf_counters` | Event counters with clear | Observation only: removing it changes nothing else |
+| `coherent_top` | Two caches + bus + counters; defines the counter events | System top for Stages 6–9 |
 
 ## Parameters and Address Breakdown
 
@@ -335,56 +336,85 @@ Both races need the snoop to land between accept and grant. The directed tests f
 
 ## Performance Counters
 
-> Planned (Stage 8)
+`perf_counters` holds one 32-bit counter per event and a synchronous clear (`perf_clear`) that wins over an event in the same cycle. `coherent_top` defines the events from signals that already cross the cache/bus boundary, so no cache or bus logic changes. Counters wrap at 2³² (43 s at 100 MHz).
 
-Per cache: hits, misses, writebacks, upgrades, snoops received, invalidations received. Bus: transactions per command, busy cycles. These drive the false-sharing comparison.
+| Counter (per cache) | Counts |
+| --- | --- |
+| load, store | Accepted CPU requests |
+| fill | BusRd or BusRdX issued (misses) |
+| upgrade | BusUpgr issued (store to S) |
+| writeback | WriteBack issued (dirty evictions) |
+| inval | Snoop BusRdX or BusUpgr that hit: a valid line lost to the peer |
+| supply | Snoop that hit an M line: this cache supplied the data |
+| wait | Cycles with `bus_req` or `bus_gnt`: the CPU is blocked on the bus |
+
+| Counter (system) | Counts |
+| --- | --- |
+| cycles | Every cycle |
+| bus_busy | Cycles the bus is not idle |
+| mem_rd, mem_wr | Memory reads, memory writes |
+
+Hits are accesses − fills − upgrades: every access ends as a hit, a fill or an upgrade.
+
+### False Sharing
+Both CPUs run the same loop, 100 times: load a word, store it. Measured at `WAYS = 2` (`coh_perf_test`, default memory):
+
+| Mode | Words | Cycles | Bus transactions | Invalidations | Wait cycles |
+| --- | --- | --- | --- | --- | --- |
+| Private | One word in each CPU's own line | 634 | 2 | 0 | 34 |
+| False sharing | Two different words of one line | 1,890 | 243 | 196 | 2,470 |
+| True sharing | The same word | 1,818 | 241 | 196 | 2,316 |
+
+Private lines cost only the two cold misses: each fill is E and the store is silent. With false sharing the line moves between the caches on almost every access, exactly as with true sharing, although the CPUs never touch each other's data. The peer usually takes the line between a CPU's load and its store, so most transactions are BusRdX served by the peer's M copy (over both sharing modes: 302 BusRdX, 92 BusRd, 90 BusUpgr, 59 lost upgrades). Coherence works on lines, not words: the fix is in software (pad the data to separate lines).
 
 ## Board Demo
 
 > Planned (Stage 9)
 
-`coherent_top` on a Nexys A7-100T at 100 MHz. Two synthesizable traffic generators replace the CPU agents. A BRAM memory implements the line channel with fixed latency. A switch selects true sharing (both CPUs write the same word) or false sharing (different words in the same line) or no sharing (different lines). The 7-segment display shows bus transactions and invalidations for the selected run.
+`coherent_top` built for a Nexys A7-100T at 80 MHz (an MMCM derives it from the 100 MHz board clock; see [Closing 100 MHz](#closing-100-mhz)). Two synthesizable traffic generators replace the CPU agents. A BRAM memory implements the line channel with fixed latency. A switch selects true sharing (both CPUs write the same word) or false sharing (different words in the same line) or no sharing (different lines). The 7-segment display shows bus transactions and invalidations for the selected run.
 
 ## Synthesis
 
-Out-of-context synthesis and implementation of `l1_cache` on `xc7a100tcsg324-1` (`syn/synth_ooc.tcl`), 100 MHz clock. Inputs arrive 1 ns after the edge and outputs are needed 1 ns before it: the CPU, memory and bus are assumed registered.
+Out-of-context synthesis and implementation on `xc7a100tcsg324-1` (`syn/synth_ooc.tcl`), 100 MHz clock. Inputs arrive 1 ns after the edge and outputs are needed 1 ns before it: the CPU, memory and bus are assumed registered.
 
-| | `WAYS = 1` | `WAYS = 2` |
-| --- | --- | --- |
-| LUTs | 1,193 | 2,140 |
-| Flip-flops | 1,601 | 3,141 |
-| F7 / F8 muxes | 216 / 92 | 472 / 188 |
-| Block RAM (RAMB36) | 4 | 8 |
-| LUTRAM | 0 | 0 |
-| WNS at 10 ns | −0.135 ns | −1.152 ns |
-| Fmax (estimate) | 98.7 MHz | 89.7 MHz |
+| | `l1_cache` 1 way (Stage 5) | `l1_cache` 2 ways (Stage 5) | `l1_cache` 2 ways (final) | `coherent_top` 2 ways (final) |
+| --- | --- | --- | --- | --- |
+| LUTs | 1,193 | 2,140 | 2,327 | 5,312 |
+| Flip-flops | 1,601 | 3,141 | 3,145 | 7,256 |
+| Block RAM (RAMB36) | 4 | 8 | 16 | 32 |
+| LUTRAM | 0 | 0 | 0 | 0 |
+| WNS at 10 ns | −0.135 ns | −1.152 ns | −1.191 ns | −1.613 ns |
+| Fmax (estimate) | 98.7 MHz | 89.7 MHz | 89.4 MHz | 86.1 MHz |
 
-The data array maps to block RAM as intended: one RAMB36 per 64-bit slice of a 256-bit way, 4 per way, with the 32 byte enables on the BRAM write-enable pins. Tags and state stay in flip-flops (`SETS × WAYS × 23` bits = 2,944 of the 3,141 at 2 ways), so the tag read is a 64:1 mux per bit built from LUT6 + MUXF7 + MUXF8.
+The data array maps to block RAM as intended, with the 32 byte enables on the BRAM write-enable pins. Stage 6 made it true dual-port (port B serves snoops), and a true dual-port RAMB36 is at most 36 bits wide per port instead of 72, so the BRAM count doubled. Tags and state stay in flip-flops (`SETS × WAYS × 23` = 2,944 bits per cache), so a tag read is a 64:1 mux per bit built from LUT6 + MUXF7 + MUXF8. The full system is two caches plus the bus, the counters (20 × 32 flip-flops) and the line-wide bus datapath.
+
+### Tag Write Port
+The first full-system run reached only 76.8 MHz (WNS −3.025 ns, with routing congestion). Its critical path ended at the clock enable of a tag flop. `tag_array` had one write port shared by state and tag writes, driven by a priority chain (snoop > store hit > WriteBack > fill > upgrade). Only fills write tags, and a fill never depends on the tag compare. But synthesis cannot know that a fill and a hit are mutually exclusive, so the shared index and way put the compare in front of every tag flop's enable.
+
+`tag_array` now has a separate tag port, driven only by fills and only from registered signals. The state and LRU ports use the lookup set directly: it is the set every state write targets anyway. The behavior is unchanged: the same seeds give identical traffic, and `a_tag_with_state` checks that every tag write comes with a state write to the same set and way. Result: 86.1 MHz, congestion gone.
 
 ### Critical Path
-Store-hit write enable, all in the accept cycle:
+Store-hit write enable in `coherent_top`, all in the accept cycle:
 
 | Step | Cells | Ends at (ns) |
 | --- | --- | --- |
-| Tag flop clock-to-out + route | FDRE | 2.90 |
-| 64:1 tag read mux by `index` + route | LUT6, MUXF7, MUXF8, LUT6 | 6.14 |
-| 21-bit tag compare | LUT6, CARRY4 | 7.24 |
-| `hit_way` (match and valid), fanout 74 | LUT6 | 8.20 |
-| `store_hit`, fanout 104 | LUT6 | 10.32 |
-| Byte write enable for the hit way | 2 × LUT6 | 11.51 |
-| BRAM `WEBWE` setup | RAMB36E1 | required 10.36 |
+| FSM state flop + lookup set mux (snoop, CPU or held request), fanout 325 → 463 | FDRE, LUT | 4.52 |
+| 64:1 tag read mux + route | LUT6, MUXF7, MUXF8 | 6.67 |
+| 21-bit tag compare, match and valid | LUT, 2 × CARRY4 | 8.24 |
+| `hit_way` | LUT | 9.18 |
+| `store_hit`, fanout 117 | LUT | 10.17 |
+| Byte write enable for the hit way | 2 × LUT | 11.97 |
+| BRAM `WEA` setup | RAMB36E1 | required 10.36 |
 
-Logic is 2.5 ns of the 10.5 ns; routing is 76%. The tag bits are spread over thousands of flops, and `store_hit` fans out to every byte enable of both ways and to every state flop's enable. At `WAYS = 1` there is no way select and half the fanout: the worst path becomes tag compare → tag/state flop enable (a store hit rewrites the tag with the state), and it misses by 0.135 ns.
-
-The second-worst endpoints are the tag flops' clock enables: a store hit writes tag and state together, so every tag flop's enable depends on the hit. Of 7,288 endpoints, 3,498 fail at `WAYS = 2`.
+12 logic levels, 73% routing. This is the Stage 5 path, with the snoop-aware lookup mux in front of it. Grouping all 750 failing endpoints shows it is not a single path. The data BRAM write enable (−1.61 ns), the state flop inputs (−0.80 ns), the FSM state enable (−0.70 ns), the LRU bits (−0.64 ns) and the read data output (−0.36 ns) all start from the same chain: choose the set, read 2 of 64 tags, compare, select the way. Tool effort does not close the gap: timing-driven directives at every step (`synth_ooc.tcl ... explore`) reached −1.69 ns.
 
 ### Closing 100 MHz
-The board demo (Stage 9) needs 100 MHz. Options, from least to most invasive:
-1. A store hit writes only the state (the tag is unchanged), so tag flop enables depend only on fills. Removes most failing endpoints; likely enough at `WAYS = 1`, not at 2.
-2. Write the store-hit data one cycle later from a registered copy (way, index, strobe, data). The BRAM write enable then starts at a flop. A load accepted in that cycle to the same line needs the pending bytes forwarded.
-3. Register the CPU request before the tag lookup: a 2-cycle hit.
+The 1-cycle hit is the limit: a hit commits data, state and LRU at the end of its accept cycle (a locked decision). The options were:
+1. A store hit writes only the state, not the tag. Done (Stage 6), and finished by the tag write port above.
+2. Write the store-hit data one cycle later from a register, forwarding it to a load of the same line. Fixes only the BRAM endpoint; the state, FSM and LRU paths still miss by up to 0.8 ns.
+3. Register the lookup: a 2-cycle hit. Reaches 100 MHz, but doubles hit latency (20 ns per hit at 100 MHz vs 11.6 ns at 86 MHz).
 
-Option 1 is in place since Stage 6: only a fill writes a tag; store hits, snoops and WriteBacks write the state alone. The numbers above are from before it. The rest is decided with the full-system numbers in Stage 8.
+The design keeps the 1-cycle hit. The board build (Stage 9) runs the system at 80 MHz (12.5 ns, about 0.9 ns of margin), from an MMCM on the 100 MHz board clock.
 
 ## Reset
 Synchronous, active-high `rst`. Every line state goes to I, every LRU bit to 0, and the controller and bus to idle. The data array is not reset: block RAM cannot be, and an I line is never read.

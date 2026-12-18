@@ -28,8 +28,8 @@ flowchart LR
 | 5 | Synthesis of `l1_cache` | Done |
 | 6 | Two caches, atomic snooping bus, MSI | Done |
 | 7 | E state, race handling, coherence stress | Done |
-| 8 | Performance counters, false-sharing demo | – |
-| 9 | Nexys A7-100T board demo | – |
+| 8 | Performance counters, false-sharing demo, full-system synthesis | Done |
+| 9 | Board top for the Nexys A7-100T at 80 MHz (Vivado build; no board yet) | – |
 
 ## Results
 
@@ -42,6 +42,17 @@ flowchart LR
 | 4 | 49/49 runs pass on a UVM environment (CPU agent, line monitor, scoreboard wrapping the reference model, coverage). Merged functional coverage 100% at `WAYS` = 1 and 2 (6 covergroups). Mutation testing: 31/31 killable planted bugs caught, 1 equivalent until Stage 6 |
 | 6 | 59/59 runs pass. `coherent_top` (2 caches + snoop bus): 13 directed coherence scenarios (read from a Modified peer, upgrades, invalidations, dirty eviction through the bus), each step checked for exact bus transactions, memory commands and line states; every load checked against one global memory model; SWMR, arbitration and snoop assertions never fire. Bus coverage 100%. Mutation testing: 32/32 caught, including the one equivalent with a single cache |
 | 7 | 79/79 runs pass. MESI with the E state. 20 directed scenarios, including both races forced cycle-accurately on each CPU; 28 random runs with both CPUs issuing at once (6,000 requests each, true and false sharing, conflict sets): 91,110 loads checked, 0 mismatches, 557 lost upgrades and 685 snooped dirty victims handled. MESI transition, snoop × state, eviction and race coverage 100%. Mutation testing: 44/44 caught, including 12 coherence bugs |
+| 8 | 84/84 runs pass. 20 hardware performance counters (per cache: loads, stores, fills, upgrades, WriteBacks, invalidations, data supplied, miss wait cycles; system: cycles, bus busy, memory reads and writes), every counter checked exactly against the testbench's own count after each test phase. Mutation testing: 48/48 caught, including 4 counter bugs |
+
+False sharing, measured by the counters (`coh_perf_test`, `WAYS` = 2, 100 load + store pairs per CPU, both CPUs at once):
+
+| Mode | Cycles | Bus transactions | Invalidations |
+| --- | --- | --- | --- |
+| Private lines | 634 | 2 | 0 |
+| False sharing (different words, same line) | 1,890 | 243 | 196 |
+| True sharing (same word) | 1,818 | 241 | 196 |
+
+Coherence tracks lines, not words, so false sharing costs as much as true sharing.
 
 Same stimulus at both widths (`sim/compare_ways.sh`, `l1` config, 3,000 random requests, seeds 1–5):
 
@@ -50,15 +61,15 @@ Same stimulus at both widths (`sim/compare_ways.sh`, `l1` config, 3,000 random r
 | Eviction (conflict + capacity) misses | 1,614–1,790 | 1,275–1,423 (−19 to −22%) |
 | Memory reads | 1,693–1,869 | 1,408–1,556 (−15 to −18%) |
 
-Synthesis of `l1_cache`, out of context, Artix-7 `xc7a100tcsg324-1`, 100 MHz target ([details](docs/architecture.md#synthesis)):
+Synthesis, out of context, Artix-7 `xc7a100tcsg324-1`, 100 MHz target ([details](docs/architecture.md#synthesis)):
 
-| | 1 way | 2 ways |
-| --- | --- | --- |
-| LUTs / flip-flops | 1,193 / 1,601 | 2,140 / 3,141 |
-| Block RAM (RAMB36) | 4 | 8 |
-| Fmax (estimate) | 98.7 MHz | 89.7 MHz |
+| | `l1_cache` 1 way (Stage 5) | `l1_cache` 2 ways | `coherent_top` (2 caches + bus + counters) |
+| --- | --- | --- | --- |
+| LUTs / flip-flops | 1,193 / 1,601 | 2,327 / 3,145 | 5,312 / 7,256 |
+| Block RAM (RAMB36) | 4 | 16 | 32 |
+| Fmax (estimate) | 98.7 MHz | 89.4 MHz | 86.1 MHz |
 
-Critical path: tag flops → 64:1 tag mux → tag compare → hit way → store-hit byte write enable on the data BRAM. 76% of it is routing.
+Critical path: lookup set mux → 64:1 tag mux → tag compare → hit way → store-hit byte write enable on the data BRAM, 73% routing. The single-cycle hit sets the clock. Splitting the tag write port from the state port removed a false path through the compare (76.8 → 86.1 MHz for the full system). The rest would need a 2-cycle hit, which doubles hit latency, so the board build runs at 80 MHz.
 
 ## How to Run
 
@@ -69,10 +80,11 @@ sim/regress.sh                                   # full regression + merged cove
 sim/run.sh -t tb_top -p UVM_TESTNAME=l1_test -s 3 -p STORE_PCT=100   # L1, stores only
 sim/run.sh -t tb_top -p UVM_TESTNAME=l1_test -d CACHE_WAYS=1         # L1, direct-mapped
 sim/run.sh -t tb_coh -p UVM_TESTNAME=coh_test -c                     # two caches: directed + random coherence
+sim/run.sh -t tb_coh -p UVM_TESTNAME=coh_perf_test                # false-sharing demo, counter table
 sim/run.sh -t tb_mem_model -s 7 -p MAX_LAT=20    # memory model test
 sim/mutate.sh                                    # mutation testing (sim/mutants.list)
 sim/compare_ways.sh l1                           # 1-way vs 2-way misses, after a regression
-vivado -mode batch -source syn/synth_ooc.tcl -tclargs l1_cache 10.0 2   # synthesis: top, period (ns), ways
+mkdir -p syn/out && cd syn/out && vivado -mode batch -source ../synth_ooc.tcl -tclargs coherent_top 10.0 2   # synthesis: top, period (ns), ways [, explore]
 ```
 
 Logs are written to `sim/out/<build>/seed_<n>.log`, synthesis reports to `syn/out/<top>_w<ways>/`.

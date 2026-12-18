@@ -6,10 +6,11 @@
 #        sim/mutate.sh -r                       (summary of the last results only)
 #
 # Each mutant is applied to a scratch copy of rtl/ tb/ sim/ (sim/out/mutants/
-# tree_<pid>), never to the repo. It runs tb_top + l1_test at the default WAYS,
-# seed 1; a mutant that survives is rerun with seeds 2 and 3, then tb_coh +
-# coh_dir_test (two caches, seed 1). The checks that
-# fired are read from the log: UVM message IDs ([DATA], [TRAFFIC], [WAY], ...),
+# tree_<pid>), never to the repo. For seeds 1, 2, 3 in turn it runs tb_top +
+# l1_test (one cache), then tb_coh + coh_test (two caches: directed scenarios,
+# then N_REQ random requests per CPU), at the default WAYS, and stops at the
+# first failure. Mutants of rtl/snoop_bus.sv skip tb_top, which has no bus.
+# The checks that fired are read from the log: UVM message IDs ([DATA], [TRAFFIC], [WAY], ...),
 # assertion labels ([a_...]), covergroup illegal bins and build failures.
 # One result file per mutant goes to sim/out/mutants/results/; the summary
 # (sim/out/mutants/summary.txt) covers every result present, so several
@@ -65,32 +66,31 @@ run_one() {
     OLD="$old" NEW="$new" perl -0777 -i -pe '$o=$ENV{OLD}; $n=$ENV{NEW}; $o=~s/\\n/\n/g; $n=~s/\\n/\n/g; s/\Q$o\E/$n/' "$tree/$file"
   done < <(grep -vE '^\s*(#|$)' "$LIST" | awk -F"$SEP" -v id="$id" '$1==id')
 
+  # Bus-only mutants cannot affect the single-cache bench.
+  local tops=(tb_top tb_coh)
+  if ! grep -vE '^\s*(#|$)' "$LIST" | awk -F"$SEP" -v id="$id" '$1==id {print $3}' | grep -qv '^rtl/snoop_bus.sv$'; then
+    tops=(tb_coh)
+  fi
+
   status="survived"
   for seed in 1 2 3; do
-    local keep=(); [ "$seed" != 1 ] && keep=(-k)
-    "$tree/sim/run.sh" -t tb_top -b "mut_$id" -s "$seed" -p UVM_TESTNAME=l1_test -p "N_REQ=$N_REQ" \
-      "${keep[@]+"${keep[@]}"}" > "$OUT/$id.run.txt" 2>&1
-    log="$tree/sim/out/mut_$id/seed_$seed.log"
-    if grep -qE 'FAIL .*\((compile|elaborate)' "$OUT/$id.run.txt"; then
-      status="build_failed"; caught=$(cat "$OUT/$id.run.txt"); break
-    fi
-    if grep -q '^FAIL' "$OUT/$id.run.txt"; then
-      status="killed"; caught="seed $seed: $(classify "$log")"
-      cp "$log" "$OUT/$id.log"
-      break
-    fi
+    local top build test keep
+    for top in "${tops[@]}"; do
+      if [ "$top" = tb_top ]; then build="mut_$id"; test=l1_test; else build="mut_coh_$id"; test=coh_test; fi
+      keep=(); [ "$seed" != 1 ] && keep=(-k)
+      "$tree/sim/run.sh" -t "$top" -b "$build" -s "$seed" -p "UVM_TESTNAME=$test" -p "N_REQ=$N_REQ" \
+        "${keep[@]+"${keep[@]}"}" > "$OUT/$id.run.txt" 2>&1
+      log="$tree/sim/out/$build/seed_$seed.log"
+      if grep -qE 'FAIL .*\((compile|elaborate)' "$OUT/$id.run.txt"; then
+        status="build_failed"; caught=$(cat "$OUT/$id.run.txt"); break 2
+      fi
+      if grep -q '^FAIL' "$OUT/$id.run.txt"; then
+        status="killed"; caught="$test seed $seed: $(classify "$log")"
+        cp "$log" "$OUT/$id.log"
+        break 2
+      fi
+    done
   done
-  # Two caches: behavior that only snoops can expose (e.g. an invalid MRU way).
-  if [ "$status" = "survived" ]; then
-    "$tree/sim/run.sh" -t tb_coh -b "mut_coh_$id" -s 1 -p UVM_TESTNAME=coh_dir_test > "$OUT/$id.run.txt" 2>&1
-    log="$tree/sim/out/mut_coh_$id/seed_1.log"
-    if grep -qE 'FAIL .*\((compile|elaborate)' "$OUT/$id.run.txt"; then
-      status="build_failed"; caught=$(cat "$OUT/$id.run.txt")
-    elif grep -q '^FAIL' "$OUT/$id.run.txt"; then
-      status="killed"; caught="coh_dir_test: $(classify "$log")"
-      cp "$log" "$OUT/$id.log"
-    fi
-  fi
   printf '%s\t%s\t%s\t%s\t%s\n' "$id" "$expect" "$status" "$caught" "$desc" > "$RES/$id.txt"
   echo "$id: $status  $caught"
   rm -rf "$tree"

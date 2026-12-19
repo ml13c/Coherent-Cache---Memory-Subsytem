@@ -54,3 +54,4 @@ tb/tests/tb_cache_pkg.sv
 tb/tests/tb_mem_model.sv
 tb/tests/tb_top.sv
 tb/tests/tb_coh.sv
+tb/tests/tb_board.sv

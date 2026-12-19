@@ -5,7 +5,8 @@
 #
 # Usage (Vivado closed):
 #   vivado -mode batch -source sim/vivado_project.tcl -tclargs <project.xpr> [sim_top]
-#   sim_top: tb_coh (default, two caches, coh_test) or tb_top (one cache, l1_test)
+#   sim_top: tb_coh (default, two caches, coh_test), tb_top (one cache, l1_test)
+#            or tb_board (board top with its MMCM; Vivado links unisims and glbl)
 # Rerun it whenever sim/files.f changes. Files on disk are never deleted.
 
 if {[llength $argv] < 1} {
@@ -14,7 +15,12 @@ if {[llength $argv] < 1} {
 set repo    [file normalize [file join [file dirname [info script]] ..]]
 set xpr     [file normalize [lindex $argv 0]]
 set sim_top [expr {[llength $argv] > 1 ? [lindex $argv 1] : "tb_coh"}]
-set test    [expr {$sim_top eq "tb_coh" ? "coh_test" : "l1_test"}]
+switch -- $sim_top {
+  tb_coh   { set test coh_test }
+  tb_top   { set test l1_test }
+  tb_board { set test "" }
+  default  { error "unknown sim_top $sim_top (tb_coh, tb_top or tb_board)" }
+}
 
 open_project $xpr
 
@@ -50,7 +56,7 @@ set_property top_lib xil_defaultlib [get_filesets sim_1]
 set sim [get_filesets sim_1]
 set_property -name {xsim.compile.xvlog.more_options}   -value {-L uvm} -objects $sim
 set_property -name {xsim.elaborate.xelab.more_options} -value {-L uvm} -objects $sim
-set_property -name {xsim.simulate.xsim.more_options}   -value "-testplusarg UVM_TESTNAME=$test" -objects $sim
+set_property -name {xsim.simulate.xsim.more_options}   -value [expr {$test eq "" ? "" : "-testplusarg UVM_TESTNAME=$test"}] -objects $sim
 set_property -name {xsim.simulate.runtime}             -value {-all} -objects $sim
 update_compile_order -fileset sources_1
 update_compile_order -fileset sim_1

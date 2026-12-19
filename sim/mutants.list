@@ -64,3 +64,13 @@ P1 @@ kill @@ rtl/perf_counters.sv @@ if (rst || clear) cnt[i] <= '0; @@ if (rst
 P2 @@ kill @@ rtl/coherent_top.sv @@ snp_resp_valid && snp_hit && (snoop_cmd != BUS_RD); @@ snp_resp_valid && snp_hit; @@ Invalidation counter also counts BusRd snoop hits
 P3 @@ kill @@ rtl/coherent_top.sv @@ assign perf_ev[P + PERF_WAIT]   = breq || bgnt; @@ assign perf_ev[P + PERF_WAIT]   = bgnt; @@ Wait counter misses the cycles spent waiting for the grant
 P4 @@ kill @@ rtl/coherent_top.sv @@ assign perf_ev[P + PERF_SUPPLY] = snp_resp_valid && snp_dirty; @@ assign perf_ev[P + PERF_SUPPLY] = snp_resp_valid && snp_hit; @@ Supply counter counts clean snoop hits too
+
+# Board demo (Stage 9), run on tb_board
+B1 @@ kill @@ fpga/traffic_gen.sv @@ assign req_wdata = data_q + 1'b1; @@ assign req_wdata = data_q + 2'd2; @@ Generator stores the value + 2 (wrong data on the CPU port)
+B2 @@ kill @@ fpga/bram_mem.sv @@ if (clr_idx_q == IDX_W'(LINES - 1)) state_q <= MEM_IDLE; @@ if (clr_idx_q == IDX_W'(LINES / 2 - 1)) state_q <= MEM_IDLE; @@ Memory clear stops halfway: lines 32-63 are never zeroed
+B3 @@ kill @@ fpga/traffic_gen.sv @@ G_LOAD:       if (req_ready) state_q <= G_LOAD_WAIT; @@ G_LOAD:       state_q <= G_LOAD_WAIT; @@ Generator drops a load request without waiting for ready
+B4 @@ kill @@ fpga/demo_top.sv @@ sys_rst_q <= (state_q == Q_CLEAR) || (state_q == Q_CLEAR_WAIT); @@ sys_rst_q <= 1'b0; @@ System not reset between modes: caches and counters carry over
+B5 @@ kill @@ fpga/demo_top.sv @@ Q_RUN:        if (&gen_done) begin @@ Q_RUN:        if (|gen_done) begin @@ Sequencer moves on when the first generator is done
+B6 @@ kill @@ fpga/uart_tx.sv @@ shift_q <= {1'b1, data, 1'b0}; @@ shift_q <= {1'b0, data, 1'b0}; @@ UART frame has no stop bit
+B7 @@ kill @@ fpga/uart_report.sv @@ hex_char(val[(NIBBLES - 1 - nib_q) * 4 +: 4]) @@ hex_char(val[nib_q * 4 +: 4]) @@ Report prints the hex digits least significant first
+B8 @@ kill @@ fpga/seg7_display.sv @@ assign nibble = value[digit * 4 +: 4]; @@ assign nibble = value[(7 - digit) * 4 +: 4]; @@ Display shows the digits in reverse order

@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # run.sh: compile, elaborate and run one simulation with Vivado xsim.
 #
-# Usage: sim/run.sh -t <top> [-b <build>] [-d NAME=VAL]... [-s <seed>] [-p NAME=VAL]... [-k] [-c]
+# Usage: sim/run.sh -t <top> [-b <build>] [-d NAME=VAL]... [-s <seed>] [-p NAME=VAL]... [-k] [-c] [-u]
 #   -t  top module                 -b  build name (default: <top>)
 #   -d  compile-time define        -s  seed (default: 1)
 #   -p  plusarg                    -k  reuse an existing build (skip compile/elaborate)
 #   -c  save functional coverage to sim/out/<build>/covdb/seed_<n> (tests with covergroups)
+#   -u  link Xilinx primitives (unisims_ver + glbl), for tops that contain them (tb_board)
 #
 # Output goes to sim/out/<build>/. Prints PASS or FAIL and exits 0 only on PASS.
 # A run passes only if its log contains "TEST PASSED" and no Error/Fatal lines:
@@ -19,10 +20,10 @@
 set -u
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-TOP="" BUILD="" SEED=1 KEEP=0 COV=0
+TOP="" BUILD="" SEED=1 KEEP=0 COV=0 UNISIM=0
 DEFINES=() PLUSARGS=()
 
-while getopts "t:b:d:s:p:kc" opt; do
+while getopts "t:b:d:s:p:kcu" opt; do
   case "$opt" in
     t) TOP="$OPTARG" ;;
     b) BUILD="$OPTARG" ;;
@@ -31,7 +32,8 @@ while getopts "t:b:d:s:p:kc" opt; do
     p) PLUSARGS+=("$OPTARG") ;;
     k) KEEP=1 ;;
     c) COV=1 ;;
-    *) sed -n '2,10p' "$0"; exit 2 ;;
+    u) UNISIM=1 ;;
+    *) sed -n '2,11p' "$0"; exit 2 ;;
   esac
 done
 [ -n "$TOP" ] || { echo "run.sh: -t <top> is required" >&2; exit 2; }
@@ -73,12 +75,20 @@ if [ "$KEEP" -eq 0 ] || [ ! -d "xsim.dir/$SNAP" ]; then
     for d in "${DEFINES[@]+"${DEFINES[@]}"}"; do echo "-d $d"; done
     # Sources, relative to this build directory (sim/out/<build> -> repo root).
     grep -v -e '^\s*#' -e '^\s*$' "$ROOT/sim/files.f" | sed 's|^|../../../|'
+    # glbl: the global set/reset module every Xilinx primitive model refers to.
+    # Absolute path, in Windows form under Git Bash (option files skip path conversion).
+    if [ "$UNISIM" -eq 1 ]; then
+      g="$(dirname "$(command -v "$XVLOG")")/../data/verilog/src/glbl.v"
+      command -v cygpath >/dev/null 2>&1 && g="$(cygpath -m "$g")"
+      echo "$g"
+    fi
   } > compile.f
 
   "$XVLOG" -f compile.f --log xvlog.log >/dev/null 2>&1
   { [ $? -eq 0 ] && ! grep -q '^ERROR' xvlog.log; } || fail "compile: sim/out/$BUILD/xvlog.log"
 
-  "$XELAB" "$TOP" -L uvm -s "$SNAP" -debug typical --timescale 1ns/1ps --log xelab.log >/dev/null 2>&1
+  if [ "$UNISIM" -eq 1 ]; then ELAB_TOPS=("$TOP" glbl -L unisims_ver); else ELAB_TOPS=("$TOP"); fi
+  "$XELAB" "${ELAB_TOPS[@]}" -L uvm -s "$SNAP" -debug typical --timescale 1ns/1ps --log xelab.log >/dev/null 2>&1
   { [ $? -eq 0 ] && ! grep -q '^ERROR' xelab.log; } || fail "elaborate: sim/out/$BUILD/xelab.log"
 
   for l in xvlog.log xelab.log; do

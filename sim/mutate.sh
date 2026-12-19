@@ -5,12 +5,13 @@
 # Usage: sim/mutate.sh [-n N_REQ] [ID ...]     (default: every ID in the list)
 #        sim/mutate.sh -r                       (summary of the last results only)
 #
-# Each mutant is applied to a scratch copy of rtl/ tb/ sim/ (sim/out/mutants/
+# Each mutant is applied to a scratch copy of rtl/ tb/ fpga/ sim/ (sim/out/mutants/
 # tree_<pid>), never to the repo. For seeds 1, 2, 3 in turn it runs tb_top +
 # l1_test (one cache), then tb_coh + coh_test (two caches: directed scenarios,
 # then N_REQ random requests per CPU), at the default WAYS, and stops at the
 # first failure. Mutants only in files tb_top does not instantiate (snoop_bus,
-# coherent_top, perf_counters) skip it.
+# coherent_top, perf_counters) skip it. Mutants only in fpga/ (the board demo)
+# run tb_board instead, once: it has no random stimulus.
 # The checks that fired are read from the log: UVM message IDs ([DATA], [TRAFFIC], [WAY], ...),
 # assertion labels ([a_...]), covergroup illegal bins and build failures.
 # One result file per mutant goes to sim/out/mutants/results/; the summary
@@ -43,7 +44,8 @@ ids_in_list() { grep -vE '^\s*(#|$)' "$LIST" | awk -F"$SEP" '{print $1}' | awk '
 # Which checks fired, as "NAME xCOUNT, ...", most frequent first.
 classify() {
   { grep -E '^UVM_(ERROR|FATAL) [^:]' "$1" | grep -oE '\[[A-Z_]+\]' | tr -d '[]'
-    grep -E '^Error' "$1" | grep -oE '\[a_[a-z0-9_]+\]' | tr -d '[]'
+    grep -E '^Error' "$1" | grep -oE '\[(a_[a-z0-9_]+|[A-Z]+)\]' | tr -d '[]'
+    grep -qE '^Fatal' "$1" && echo fatal
     grep -E '^ERROR' "$1" | grep -qi 'illegal' && echo illegal_bin
   } | sort | uniq -c | sort -rn | awk '{printf "%s%s x%s", (NR>1?", ":""), $2, $1}'
 }
@@ -55,7 +57,7 @@ run_one() {
 
   # Fresh copy of the sources, then every substitution for this ID.
   rm -rf "$tree"; mkdir -p "$tree/sim"
-  cp -r "$ROOT/rtl" "$ROOT/tb" "$tree/"
+  cp -r "$ROOT/rtl" "$ROOT/tb" "$ROOT/fpga" "$tree/"
   find "$ROOT/sim" -maxdepth 1 -type f -exec cp {} "$tree/sim/" \;
   while IFS= read -r line; do
     file=$(field "$line" 3); old=$(field "$line" 4); new=$(field "$line" 5)
@@ -73,14 +75,24 @@ run_one() {
        | grep -qvE '^rtl/(snoop_bus|coherent_top|perf_counters)\.sv$'; then
     tops=(tb_coh)
   fi
+  local seeds=(1 2 3)
+  if ! grep -vE '^\s*(#|$)' "$LIST" | awk -F"$SEP" -v id="$id" '$1==id {print $3}' | grep -qv '^fpga/'; then
+    tops=(tb_board); seeds=(1)
+  fi
 
   status="survived"
-  for seed in 1 2 3; do
-    local top build test keep
+  for seed in "${seeds[@]}"; do
+    local top build test keep opts
     for top in "${tops[@]}"; do
-      if [ "$top" = tb_top ]; then build="mut_$id"; test=l1_test; else build="mut_coh_$id"; test=coh_test; fi
+      opts=(-p "N_REQ=$N_REQ")
+      case "$top" in
+        tb_top)   build="mut_$id";       test=l1_test ;;
+        tb_coh)   build="mut_coh_$id";   test=coh_test ;;
+        tb_board) build="mut_board_$id"; test=tb_board; opts=(-u) ;;
+      esac
+      [ "$top" = tb_board ] || opts+=(-p "UVM_TESTNAME=$test")
       keep=(); [ "$seed" != 1 ] && keep=(-k)
-      "$tree/sim/run.sh" -t "$top" -b "$build" -s "$seed" -p "UVM_TESTNAME=$test" -p "N_REQ=$N_REQ" \
+      "$tree/sim/run.sh" -t "$top" -b "$build" -s "$seed" "${opts[@]}" \
         "${keep[@]+"${keep[@]}"}" > "$OUT/$id.run.txt" 2>&1
       log="$tree/sim/out/$build/seed_$seed.log"
       if grep -qE 'FAIL .*\((compile|elaborate)' "$OUT/$id.run.txt"; then

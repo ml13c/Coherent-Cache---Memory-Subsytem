@@ -18,7 +18,7 @@ while read -r build top defines seeds plusargs; do
   case "$build" in ''|\#*) continue ;; esac
 
   args=(-t "$top" -b "$build")
-  uvm=0; case "$top" in tb_top|tb_coh) uvm=1; args+=(-c) ;; esac
+  uvm=0; case "$top" in tb_top|tb_coh) uvm=1; args+=(-c) ;; tb_board) args+=(-u) ;; esac
   [ "$defines"  != "-" ] && for d in ${defines//,/ };  do args+=(-d "$d"); done
   [ "$plusargs" != "-" ] && for p in ${plusargs//,/ }; do args+=(-p "$p"); done
 

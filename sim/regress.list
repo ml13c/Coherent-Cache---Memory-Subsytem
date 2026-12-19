@@ -48,3 +48,7 @@ coh_dir_w2    tb_coh       CACHE_WAYS=2  1          UVM_TESTNAME=coh_test,N_REQ=
 coh_perf_w1   tb_coh       CACHE_WAYS=1  1,2        UVM_TESTNAME=coh_perf_test
 coh_perf_w2   tb_coh       CACHE_WAYS=2  1,2        UVM_TESTNAME=coh_perf_test
 coh_perf_slow_w2 tb_coh    CACHE_WAYS=2  1          UVM_TESTNAME=coh_perf_test,MIN_LAT=5,MAX_LAT=40,REQ_READY_PCT=20
+
+# Board demo top (fpga/board_top, MMCM included): UART report, display, LEDs, all
+# coherence assertions. No random stimulus, so one seed.
+board         tb_board     -             1          -

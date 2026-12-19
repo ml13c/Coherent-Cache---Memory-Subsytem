@@ -1,6 +1,6 @@
 # Verification
 
-How the design is checked. Sections for parts not built yet are marked with the stage that builds them.
+How the design is checked.
 
 ## Structure
 
@@ -338,7 +338,7 @@ Sampled by `l1_coverage` from checked requests (one cache), and with two caches 
 | B7 | Report prints the hex digits least significant first | UART values |
 | B8 | Display shows the digits in reverse order | Display |
 
-**56 of 56 mutants caught, all at seed 1** (Stage 9). L4 was equivalent with one cache and is caught by the two-cache test. C7 is caught only by `a_round_robin`: arbitration order is invisible to every data check. Every bug is caught by at least one check besides the white-box way check, except W1, which has no functional effect. The data check never fires on an LRU mutant: it is independent of the replacement policy by design, so traffic and way carry replacement.
+**56 of 56 mutants caught, all at seed 1.** L4 was equivalent with one cache and is caught by the two-cache test. C7 is caught only by `a_round_robin`: arbitration order is invisible to every data check. Every bug is caught by at least one check besides the white-box way check, except W1, which has no functional effect. The data check never fires on an LRU mutant: it is independent of the replacement policy by design, so traffic and way carry replacement.
 
 ## WAYS = 1 vs WAYS = 2
 Seed N drives the same 3,000 random addresses at both widths, so `sim/compare_ways.sh <config>` can compare them from the regression logs. It flags a seed where 2 ways do not reduce eviction misses (misses that replace a valid line: conflict and capacity; the test does not split them).

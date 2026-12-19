@@ -1,6 +1,6 @@
 # Coherent Cache & Memory Subsystem
 
-Two write-back L1 data caches kept coherent with MESI over an atomic snooping bus, written in synthesizable SystemVerilog and verified with a UVM testbench: constrained-random stimulus against a reference model, SVA protocol checks, functional coverage and mutation testing.
+Two write-back L1 data caches kept coherent with MESI over an atomic snooping bus, written in synthesizable SystemVerilog and verified with a UVM testbench: constrained-random stimulus against a reference model, SVA protocol checks, functional coverage and mutation testing. A board build for the Nexys A7-100T replaces the testbench with synthesizable traffic generators and memory, runs a false-sharing experiment and reports the performance counters over UART (built and simulated; not yet run on a board).
 
 ```mermaid
 flowchart LR
@@ -29,7 +29,7 @@ flowchart LR
 | 6 | Two caches, atomic snooping bus, MSI | Done |
 | 7 | E state, race handling, coherence stress | Done |
 | 8 | Performance counters, false-sharing demo, full-system synthesis | Done |
-| 9 | Board top for the Nexys A7-100T at 80 MHz (Vivado build; no board yet) | – |
+| 9 | Nexys A7-100T board build at 80 MHz: traffic generators, on-chip memory, UART and display (built and simulated; not yet run on a board) | Done |
 
 ## Results
 
@@ -43,6 +43,7 @@ flowchart LR
 | 6 | 59/59 runs pass. `coherent_top` (2 caches + snoop bus): 13 directed coherence scenarios (read from a Modified peer, upgrades, invalidations, dirty eviction through the bus), each step checked for exact bus transactions, memory commands and line states; every load checked against one global memory model; SWMR, arbitration and snoop assertions never fire. Bus coverage 100%. Mutation testing: 32/32 caught, including the one equivalent with a single cache |
 | 7 | 79/79 runs pass. MESI with the E state. 20 directed scenarios, including both races forced cycle-accurately on each CPU; 28 random runs with both CPUs issuing at once (6,000 requests each, true and false sharing, conflict sets): 91,110 loads checked, 0 mismatches, 557 lost upgrades and 685 snooped dirty victims handled. MESI transition, snoop × state, eviction and race coverage 100%. Mutation testing: 44/44 caught, including 12 coherence bugs |
 | 8 | 84/84 runs pass. 20 hardware performance counters (per cache: loads, stores, fills, upgrades, WriteBacks, invalidations, data supplied, miss wait cycles; system: cycles, bus busy, memory reads and writes), every counter checked exactly against the testbench's own count after each test phase. Mutation testing: 48/48 caught, including 4 counter bugs |
+| 9 | 85/85 runs pass. The board top, simulated with its MMCM, runs all three sharing modes from one reset; its UART output is decoded bit by bit and its display per digit, every value matching the counters; the hardware self-check passes and no assertion fires. Bitstream meets timing at 80 MHz. Mutation testing: 56/56 caught, including 8 board bugs |
 
 False sharing, measured by the counters (`coh_perf_test`, `WAYS` = 2, 100 load + store pairs per CPU, both CPUs at once):
 
@@ -52,7 +53,7 @@ False sharing, measured by the counters (`coh_perf_test`, `WAYS` = 2, 100 load +
 | False sharing (different words, same line) | 1,890 | 243 | 196 |
 | True sharing (same word) | 1,818 | 241 | 196 |
 
-Coherence tracks lines, not words, so false sharing costs as much as true sharing.
+Coherence tracks lines, not words, so false sharing costs as much as true sharing. On the board build, with fixed memory latency, the two are cycle-identical (433 cycles private vs 1,227 for both, [details](docs/architecture.md#board-demo)).
 
 Same stimulus at both widths (`sim/compare_ways.sh`, `l1` config, 3,000 random requests, seeds 1–5):
 
@@ -71,6 +72,8 @@ Synthesis, out of context, Artix-7 `xc7a100tcsg324-1`, 100 MHz target ([details]
 
 Critical path: lookup set mux → 64:1 tag mux → tag compare → hit way → store-hit byte write enable on the data BRAM, 73% routing. The single-cycle hit sets the clock. Splitting the tag write port from the state port removed a false path through the compare (76.8 → 86.1 MHz for the full system). The rest would need a 2-cycle hit, which doubles hit latency, so the board build runs at 80 MHz.
 
+Board build (`board_top`, full system + traffic generators + memory + UART + display): 80 MHz from an MMCM, 6,961 LUTs / 9,363 flip-flops / 36 RAMB36, WNS +0.070 ns, 0 DRC violations.
+
 ## How to Run
 
 Requires Vivado 2025.2 (xsim) and bash (Git Bash on Windows). The scripts find Vivado through `VIVADO_BIN`, then `PATH`, then the default Windows install.
@@ -81,13 +84,15 @@ sim/run.sh -t tb_top -p UVM_TESTNAME=l1_test -s 3 -p STORE_PCT=100   # L1, store
 sim/run.sh -t tb_top -p UVM_TESTNAME=l1_test -d CACHE_WAYS=1         # L1, direct-mapped
 sim/run.sh -t tb_coh -p UVM_TESTNAME=coh_test -c                     # two caches: directed + random coherence
 sim/run.sh -t tb_coh -p UVM_TESTNAME=coh_perf_test                # false-sharing demo, counter table
+sim/run.sh -t tb_board -u                       # board top with its MMCM: UART, display, LEDs
 sim/run.sh -t tb_mem_model -s 7 -p MAX_LAT=20    # memory model test
 sim/mutate.sh                                    # mutation testing (sim/mutants.list)
 sim/compare_ways.sh l1                           # 1-way vs 2-way misses, after a regression
+mkdir -p fpga/out && cd fpga/out && vivado -mode batch -source ../build.tcl   # board bitstream (fpga/out/)
 mkdir -p syn/out && cd syn/out && vivado -mode batch -source ../synth_ooc.tcl -tclargs coherent_top 10.0 2   # synthesis: top, period (ns), ways [, explore]
 ```
 
-Logs are written to `sim/out/<build>/seed_<n>.log`, synthesis reports to `syn/out/<top>_w<ways>/`.
+Logs are written to `sim/out/<build>/seed_<n>.log`, synthesis reports to `syn/out/<top>_w<ways>/`, the board build to `fpga/out/`.
 
 ## Docs
 

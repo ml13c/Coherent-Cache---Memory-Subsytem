@@ -1,10 +1,10 @@
 # Architecture
 
-Target design for the finished system. Sections for parts that are not built yet are marked with the stage that builds them.
+Design of the finished system.
 
 ## Overview
 
-Two L1 data caches, one per CPU, share memory through an atomic snooping bus. MESI keeps their copies coherent. The CPUs and the memory are testbench models; everything inside `coherent_top` is synthesizable.
+Two L1 data caches, one per CPU, share memory through an atomic snooping bus. MESI keeps their copies coherent. In verification the CPUs and the memory are testbench models; in the board build, synthesizable traffic generators and an on-chip memory take their place ([Board Demo](#board-demo)). Everything inside `coherent_top` is synthesizable.
 
 ```mermaid
 flowchart LR
@@ -369,9 +369,52 @@ Private lines cost only the two cold misses: each fill is E and the store is sil
 
 ## Board Demo
 
-> Planned (Stage 9)
+`fpga/` builds the false-sharing experiment for a Nexys A7-100T, with no testbench: hardware CPUs and memory replace the agents and the memory model. It is built and simulated in Vivado (`fpga/build.tcl`, `tb_board`); it has not run on a board.
 
-`coherent_top` built for a Nexys A7-100T at 80 MHz (an MMCM derives it from the 100 MHz board clock; see [Closing 100 MHz](#closing-100-mhz)). Two synthesizable traffic generators replace the CPU agents. A BRAM memory implements the line channel with fixed latency. A switch selects true sharing (both CPUs write the same word) or false sharing (different words in the same line) or no sharing (different lines). The 7-segment display shows bus transactions and invalidations for the selected run.
+| Module | Role | Why it is a separate module |
+| --- | --- | --- |
+| `board_top` | Pins, MMCM (100 → 80 MHz), reset and switch synchronizers | The only file with primitives and pin names |
+| `demo_top` | Sequencer, counter snapshot, outputs | Portable demo logic |
+| `traffic_gen` | Synthesizable CPU: N × (load word, store word + 1), then a check load | One per cache, same loop as `coh_perf_test` |
+| `bram_mem` | Line-channel memory: fixed latency (8 cycles), 64 lines, self-clearing | Replaces the testbench memory model |
+| `uart_tx`, `uart_report` | 8N1 serializer (115200 baud); one ASCII line per mode | Bit timing apart from formatting |
+| `seg7_display` | 8-digit hex display, multiplexed | Display timing apart from the demo |
+
+### Sequence
+After reset, `demo_top` runs private, false sharing and true sharing in that order. Each run starts cold: the caches, counters and generators are held in reset while the memory zeroes itself, so every run of a mode gives the same numbers. When both generators finish, all 20 counters are copied into a snapshot for that mode and printed:
+
+```
+P ok 00000065 00000064 00000001 ...   (20 counters, cache_pkg PERF_* order)
+F ok ...
+T -- ...
+```
+
+The status is the generators' self-check. In private and false sharing each CPU is the only writer of its word, so after N updates the word must read N (`ok`, else `ER`). In true sharing a load and store pair is not atomic and lost updates are legal, so the value is not checked (`--`). Afterwards `SW[1:0]` picks the mode and `SW[6:2]` the counter shown on the 7-segment display. LEDs 0–2 show pass per mode, 3–5 fail, 6 done, 7 MMCM locked. `CPU_RESET` reruns everything.
+
+Simulated on the board top (N = 100, memory latency 8 cycles):
+
+| Mode | Cycles | Bus transactions | Invalidations | Memory reads |
+| --- | --- | --- | --- | --- |
+| Private | 433 | 2 | 0 | 2 |
+| False sharing | 1,227 | 200 | 198 | 1 |
+| True sharing | 1,227 | 200 | 198 | 1 |
+
+With a fixed memory latency, false and true sharing are cycle-identical: the bus sees lines, not words. After the first fill every miss is served by the peer's Modified copy, so memory is read once.
+
+### Clock, Reset and Build
+The MMCM multiplies the 100 MHz oscillator to an 800 MHz VCO and divides by 10. `CPU_RESETN` and the MMCM's `locked` are asynchronous to the 80 MHz clock: a 2-flop synchronizer turns them into the synchronous `rst`, and its flops power up as 1 so the design starts in reset. The switches pass 2-flop synchronizers too. The button, switches, LEDs, display and UART are false paths in `nexys_a7.xdc`.
+
+`coherent_top` carries `DONT_TOUCH`. The generators use 4 constant addresses, and without it synthesis propagates them into the caches and removes the storage of the 60 sets the demo never uses ([bug 6](bugs.md#6-board-build-timed-a-trimmed-cache)).
+
+| `board_top`, `xc7a100tcsg324-1` | |
+| --- | --- |
+| Clock | 80 MHz (12.5 ns) from the MMCM |
+| LUTs / flip-flops | 6,961 / 9,363 (`coherent_top`: 5,256 / 7,242) |
+| Block RAM (RAMB36) | 36 (32 cache data, 4 memory) |
+| WNS / WHS | +0.070 ns / +0.043 ns, timing-driven implementation |
+| DRC | 0 violations; bitstream written |
+
+The critical path is the in-context version of the one in [Synthesis](#critical-path): the snoop bus's state → `snoop_valid` → lookup set mux → tag compare → store-hit write enable. Out of context, the snoop inputs were modeled as arriving 1 ns after the clock edge; here they come from the bus FSM, which uses most of the 0.9 ns margin. With default implementation the build misses by 0.079 ns.
 
 ## Synthesis
 
@@ -414,7 +457,7 @@ The 1-cycle hit is the limit: a hit commits data, state and LRU at the end of it
 2. Write the store-hit data one cycle later from a register, forwarding it to a load of the same line. Fixes only the BRAM endpoint; the state, FSM and LRU paths still miss by up to 0.8 ns.
 3. Register the lookup: a 2-cycle hit. Reaches 100 MHz, but doubles hit latency (20 ns per hit at 100 MHz vs 11.6 ns at 86 MHz).
 
-The design keeps the 1-cycle hit. The board build (Stage 9) runs the system at 80 MHz (12.5 ns, about 0.9 ns of margin), from an MMCM on the 100 MHz board clock.
+The design keeps the 1-cycle hit. The board build runs the system at 80 MHz, from an MMCM on the 100 MHz board clock ([Board Demo](#clock-reset-and-build)).
 
 ## Reset
 Synchronous, active-high `rst`. Every line state goes to I, every LRU bit to 0, and the controller and bus to idle. The data array is not reset: block RAM cannot be, and an I line is never read.

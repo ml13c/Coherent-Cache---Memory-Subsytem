@@ -1,6 +1,6 @@
 # Bug Log
 
-Bugs found by the testbench, in the order found.
+Bugs found by the testbench (and one by build review, #6), in the order found.
 
 ## 1. Test master raised valid in the cycle after reset
 
@@ -76,3 +76,18 @@ Bugs found by the testbench, in the order found.
 **Root cause.** Reduced to a 20-line reproduction: a module port connected to an array element or bit-select (`.v(v[1])`, packed or unpacked) is read correctly by design logic but wrongly by a concurrent assertion that samples it, whether the checker is bound or instantiated. A port connected to a plain net works.
 
 **Fix.** `coherent_top` connects each cache through nets local to its generate block (`assign req_valid = cpu_req_valid[i];`) and never connects an array element to a port directly. A positive control in the reproduction (bit 1 = 1) still fails exactly where it should.
+
+## 6. Board build timed a trimmed cache
+
+| | |
+| --- | --- |
+| Stage | 9 |
+| Found by | Review of the hierarchical utilization report after a passing build, not by the testbench |
+| Seed | n/a (synthesis) |
+| Component | Board build (`fpga/demo_top.sv`), not the cache RTL |
+
+**Symptom.** The first board build met timing at 80 MHz with 2.2 ns of slack, and its critical path was in the UART. The whole board used 3,701 LUTs and 3,246 flip-flops, less than `coherent_top` alone out of context (5,312 / 7,256). `utilization_hier.rpt` showed 103 flip-flops per cache instead of about 3,100.
+
+**Root cause.** The traffic generators use 4 constant addresses. Synthesis flattens the hierarchy and propagates constants, so it proved that only 4 of the 64 sets are ever indexed and removed the tags and states of the other 60, with the compare logic that read them. The bitstream would have carried, and been timed on, a cache that is not the verified design. Simulation cannot see this: it runs the RTL, not the netlist.
+
+**Fix.** `(* DONT_TOUCH = "TRUE" *)` on the `coherent_top` instance in `demo_top`. The hierarchy boundary is kept, so constants cannot cross it, and the full cache is built (7,242 flip-flops in `coherent_top`). Its timing is then the real one: WNS −0.079 ns at 80 MHz with default implementation, +0.070 ns with timing-driven directives (`fpga/build.tcl`).

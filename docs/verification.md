@@ -18,7 +18,7 @@ How the design is checked. Sections for parts not built yet are marked with the 
 | `tb/mem/mem_pkg.sv` | Memory model class and the initial-content function |
 | `tb/model/model_pkg.sv` | Reference model of one cache, wrapped by the scoreboard |
 | `tb/sva/` | Protocol assertions bound into `l1_cache`, lookup and snoop assertions bound into `cache_ctrl`, line-state and LRU assertions bound into `tag_array`, bus assertions bound into `snoop_bus`, SWMR bound into `coherent_top` |
-| `tb/tests/` | Sequences (`l1_seq_pkg`; two-CPU sequences in `coh_test_pkg`), tests (`l1_test_pkg`, `coh_test_pkg`), the UVM tops `tb_top` (one cache) and `tb_coh` (`coherent_top`), and the package and memory-model tests |
+| `tb/tests/` | Sequences (`l1_seq_pkg`; two-CPU sequences in `coh_test_pkg`), tests (`l1_test_pkg`, `coh_test_pkg`), the UVM tops `tb_top` (one cache) and `tb_coh` (`coherent_top`), the board test `tb_board`, and the package and memory-model tests |
 | `sim/` | File list, run, regression, mutation and comparison scripts |
 
 ## UVM Environment
@@ -240,6 +240,23 @@ The testbench counts every event itself, from different signals than the RTL use
 
 `coh_perf_test` is the false-sharing demo ([architecture](architecture.md#false-sharing)): both CPUs load and store one word 100 times (`N_ITER`), with private lines, with two words of one line, and with one shared word. Counters are cleared before and checked after each mode. The test also requires the demo's claims: private lines cost exactly the two cold misses and no invalidation, and false sharing costs at least one bus transaction per iteration and more cycles than private lines. Configs: `coh_perf` at `WAYS = 1` and `2`, seeds 1–2, and `coh_perf_slow` (slow memory) at `WAYS = 2`.
 
+## Board Test
+`tb_board` simulates the board top (`fpga/board_top`), MMCM primitive included: `run.sh -u` links Xilinx's `unisims_ver` library and `glbl`. It is not a UVM test: the board has no stimulus to randomize. It reads the board's pins the way a person would, and checks:
+
+| Check | How |
+| --- | --- |
+| Clock and reset | Waits for the MMCM to lock and the synchronized reset to drop |
+| UART report | 8N1 receiver sampling mid-bit, framing checked on every byte; three lines in order P, F, T, exact length and format; every value equals the counter snapshot |
+| Self-check status | `ok` for private and false sharing, `--` for true sharing |
+| Counter sanity | Each CPU made N + 1 loads and N stores in every mode (catches a missing reset between modes) |
+| Demo claims | Private: 2 bus transactions, 0 invalidations; false and true sharing: at least N transactions and more cycles than private |
+| 7-segment display | Decodes the segments while each anode is low, for one counter per mode and an unused selection (shows 0) |
+| LEDs | Pass for all 3 modes, no fail, done, locked |
+
+The protocol, coherence and SWMR assertions of `tb_coh` are bound here too, so the traffic generators and `bram_mem` are held to the same CPU port and line channel rules as the testbench models. The board parameters change only for simulation speed: baud divider 16 (board: 694) and display refresh 2³ cycles per digit (board: 2¹⁴).
+
+**Blind spot.** The demo never reads a line back from memory after a WriteBack, so a `bram_mem` write-data bug would pass `tb_board`. Memory data is covered by the coherence regression against the testbench memory model.
+
 ## Coverage
 Sampled by `l1_coverage` from checked requests (one cache), and with two caches by `coh_coverage` from completed bus transactions and `coh_state_cov` from `coh_probe_if` events. `sim/regress.sh` saves one database per run (`run.sh -c`) and merges them with `xcrg`, once per top and `WAYS` value (the covergroups and way bins differ), into `sim/out/coverage/`.
 
@@ -260,7 +277,7 @@ Sampled by `l1_coverage` from checked requests (one cache), and with two caches 
 **Goal:** 100% of every covergroup in the merged regression at each `WAYS`, and 100% of every reachable covergroup in each single default run. **Result:** 100% merged at `WAYS = 1` and at `WAYS = 2`; every default-config run alone also reaches 100%.
 
 ## Mutation Testing
-`sim/mutate.sh` plants each bug from `sim/mutants.list` alone in a scratch copy of the sources. For seeds 1, 2 and 3 in turn it runs `l1_test` (one cache, 3,000 random requests), then `coh_test` (two caches, directed scenarios plus 3,000 random requests per CPU), at `WAYS = 2`, and stops at the first failure. Bugs in `snoop_bus`, `coherent_top` or `perf_counters` skip `l1_test`, which has none of them. It reads which checks fired from the log. R, M, T, L and W are the cumulative Stage 1–3 set, retargeted at the Stage 6 controller (earlier stages ran subsets of it against `tb_l1`, the module testbench this environment replaced); C is the coherence set (Stage 7), P the performance counters (Stage 8).
+`sim/mutate.sh` plants each bug from `sim/mutants.list` alone in a scratch copy of the sources. For seeds 1, 2 and 3 in turn it runs `l1_test` (one cache, 3,000 random requests), then `coh_test` (two caches, directed scenarios plus 3,000 random requests per CPU), at `WAYS = 2`, and stops at the first failure. Bugs in `snoop_bus`, `coherent_top` or `perf_counters` skip `l1_test`, which has none of them. It reads which checks fired from the log. R, M, T, L and W are the cumulative Stage 1–3 set, retargeted at the Stage 6 controller (earlier stages ran subsets of it against `tb_l1`, the module testbench this environment replaced); C is the coherence set (Stage 7), P the performance counters (Stage 8), B the board demo (Stage 9). Bugs only in `fpga/` run `tb_board` instead, once (it has no random stimulus).
 
 | ID | Planted bug | Caught by (first seed) |
 | --- | --- | --- |
@@ -312,8 +329,16 @@ Sampled by `l1_coverage` from checked requests (one cache), and with two caches 
 | P2 | Invalidation counter also counts BusRd snoop hits | Counter check |
 | P3 | Wait counter misses the cycles spent waiting for the grant | Counter check |
 | P4 | Supply counter counts clean snoop hits too | Counter check |
+| B1 | Generator stores the value + 2 | Self-check status (UART), fail LED |
+| B2 | Memory clear stops halfway: lines 32–63 are never zeroed | Self-check status (UART), fail LED |
+| B3 | Generator drops a load request without waiting for ready | `a_valid_held`, watchdog |
+| B4 | System not reset between modes | Load/store counts |
+| B5 | Sequencer moves on when the first generator is done | UART values, display, demo claims, LEDs |
+| B6 | UART frame has no stop bit | UART framing |
+| B7 | Report prints the hex digits least significant first | UART values |
+| B8 | Display shows the digits in reverse order | Display |
 
-**48 of 48 mutants caught, all at seed 1** (Stage 8). L4 was equivalent with one cache and is caught by the two-cache test. C7 is caught only by `a_round_robin`: arbitration order is invisible to every data check. Every bug is caught by at least one check besides the white-box way check, except W1, which has no functional effect. The data check never fires on an LRU mutant: it is independent of the replacement policy by design, so traffic and way carry replacement.
+**56 of 56 mutants caught, all at seed 1** (Stage 9). L4 was equivalent with one cache and is caught by the two-cache test. C7 is caught only by `a_round_robin`: arbitration order is invisible to every data check. Every bug is caught by at least one check besides the white-box way check, except W1, which has no functional effect. The data check never fires on an LRU mutant: it is independent of the replacement policy by design, so traffic and way carry replacement.
 
 ## WAYS = 1 vs WAYS = 2
 Seed N drives the same 3,000 random addresses at both widths, so `sim/compare_ways.sh <config>` can compare them from the regression logs. It flags a seed where 2 ways do not reduce eviction misses (misses that replace a valid line: conflict and capacity; the test does not split them).

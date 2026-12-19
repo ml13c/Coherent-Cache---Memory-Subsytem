@@ -6,4 +6,5 @@
 *.md    text eol=lf
 *.f     text eol=lf
 *.list  text eol=lf
+*.xdc   text eol=lf
 *.bat   text eol=crlf

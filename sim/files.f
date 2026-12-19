@@ -11,6 +11,16 @@ rtl/snoop_bus.sv
 rtl/perf_counters.sv
 rtl/coherent_top.sv
 
+# Board demo (fpga/): synthesizable, built by fpga/build.tcl, simulated by tb_board
+fpga/demo_pkg.sv
+fpga/traffic_gen.sv
+fpga/bram_mem.sv
+fpga/uart_tx.sv
+fpga/uart_report.sv
+fpga/seg7_display.sv
+fpga/demo_top.sv
+fpga/board_top.sv
+
 # Testbench infrastructure
 tb/env/line_if.sv
 tb/env/cpu_if.sv
